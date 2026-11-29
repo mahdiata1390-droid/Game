@@ -4,7 +4,10 @@ on:
   workflow_dispatch:
   push:
     # Path filters are not evaluated for tag pushes, so an explicit tag ignore
-    # is required to keep release tags off this legacy Godot pipeline.
+    # is required to keep release tags off this legacy Godot pipeline. branches
+    # keeps branch pushes (path-filtered) working.
+    branches:
+      - "**"
     tags-ignore:
       - "**"
     paths:
