@@ -266,7 +266,11 @@ jobs:
           } > playable/SIZE-REPORT.txt
           test "$apk_bytes" -gt 20000000
           test "$web_bytes" -gt 20000000
-          test "$single_bytes" -gt 500000
+          # The inlined HTML is the game's code only (~175 kB); the art and audio
+          # it loads sit beside it in playable/web.
+          test "$single_bytes" -gt 100000
+          grep -q 'id="scene"' playable/web/medieval-sandbox.html
+          grep -q 'touch-ui' playable/web/medieval-sandbox.html
           cat playable/SIZE-REPORT.txt
           {
             echo "version=$VERSION_NAME"
