@@ -6,6 +6,10 @@ name: Forge Engine Build
 
 on:
   push:
+    # Release tags are handled by android-build.yml (APK + draft release);
+    # this workflow only builds the web artifact on branch pushes.
+    tags-ignore:
+      - "**"
   workflow_dispatch:
 
 permissions:

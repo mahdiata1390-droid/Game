@@ -10,7 +10,9 @@ SHA-256 and release notes as the `medieval-sandbox-android-1.0.0` artifact.
 
 The `v1.0.0` tag sits on `2702c3e`. Pushing a `v*` tag runs the `release` job, which opens a
 **draft** GitHub Release holding `medieval-sandbox-1.0.0.apk`, its `.sha256`, the release
-notes, the audio credits and `signing-fingerprint.txt`. For `v1.0.0` that draft exists as
+notes, the audio credits and `signing-fingerprint.txt`. A `v*` tag triggers this workflow
+only — the legacy `Forge Engine Build` and `Godot Android Build` workflows ignore tags
+(`tags-ignore: "**"`) and still run on branch pushes. For `v1.0.0` that draft exists as
 *Medieval Sandbox 1.0.0*; publishing it is the only manual step, so nothing goes live by
 accident:
 
