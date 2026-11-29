@@ -55,6 +55,13 @@
             <div><span class="hud-label">Foes</span><strong id="hud-foes">9</strong></div>
           </div>
           <div id="hud-log" class="hud-log">Click or press Space to strike.</div>
+          <div id="satchel" class="satchel" aria-label="Satchel">
+            <div class="satchel-head">
+              <span>Satchel</span>
+              <span id="satchel-gold">250 gold</span>
+            </div>
+            <div id="satchel-items" class="satchel-items"></div>
+          </div>
         </div>
         <div id="boot" class="boot">
           <div class="boot-card">
@@ -69,6 +76,7 @@
           <span><kbd>Wheel</kbd> zoom</span>
           <span><kbd>Space</kbd> attack</span>
           <span><kbd>F</kbd> first person</span>
+          <span><kbd>H</kbd> heal</span>
         </div>
       </main>
 
@@ -91,6 +99,8 @@
     <div id="touch-ui">
       <div id="touch-stick" class="touch-stick"><span id="touch-knob" class="touch-knob"></span></div>
       <button id="touch-strike" class="touch-strike" type="button">Strike</button>
+      <button id="touch-heal" class="touch-toggle touch-heal" type="button">Heal</button>
+      <button id="touch-bag" class="touch-toggle touch-bag" type="button">Bag</button>
       <button id="touch-council" class="touch-toggle touch-council" type="button">Council</button>
       <button id="touch-audio" class="touch-toggle touch-audio" type="button" aria-label="Mute sound">♪</button>
       <button id="touch-play" class="touch-toggle" type="button">Pause</button>

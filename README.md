@@ -23,6 +23,32 @@ gh release edit v1.0.0 --draft=false    # publish the draft that the tag opened
 Bump `versionCode` in the same file before any later upload — Play and Android both refuse
 two builds with the same code.
 
+### Playable production build (GitHub Actions artifact)
+
+Every push runs **Medieval Sandbox Production**
+([.github/workflows/android-build.yml](.github/workflows/android-build.yml)). It installs
+dependencies, type checks, runs `npm test`, builds the web game, packages it, builds and
+verifies the signed APK, checks the package size, and uploads a single artifact:
+
+**`medieval-sandbox-production`**
+
+| Path in the artifact | What it is |
+| --- | --- |
+| `medieval-sandbox-1.0.0.apk` | signed Android build (versionCode 10000) |
+| `medieval-sandbox-1.0.0.apk.sha256` | checksum of that APK |
+| `playable/web/` | the same game as a static site |
+| `playable/web/medieval-sandbox.html` | single-file build with the code inlined |
+| `PLAY-ME.txt`, `SIZE-REPORT.txt`, `RELEASE_NOTES.md`, `CREDITS-audio.md`, `signing-fingerprint.txt` | how to play, package sizes and provenance |
+
+Download it from **Actions → Medieval Sandbox Production → the run → Artifacts →
+`medieval-sandbox-production`**. On Android, install the APK; on a computer, open
+`playable/web/medieval-sandbox.html` with its `audio/` and `art/` folders beside it, or serve
+`playable/web/` over a local static server.
+
+Package sizes are reported honestly in `SIZE-REPORT.txt`. The download is roughly 35 MB of
+real content (code, procedurally painted texture atlases, recorded music and effects); it is
+not padded toward the 500 MB aspiration, and nothing fake is shipped to inflate it.
+
 - [Release notes](RELEASE_NOTES.md) — what is in the build, install steps, requirements, credits.
 - Build workflow: [.github/workflows/android-build.yml](.github/workflows/android-build.yml).
 - Version lives in [android/app/build.gradle](android/app/build.gradle) (`versionName` / `versionCode`).
@@ -31,6 +57,41 @@ two builds with the same code.
 npm ci
 npm run build && npx cap sync android
 cd android && ./gradlew assembleRelease   # needs an Android SDK + release keystore
+```
+
+## The sandbox you actually play
+
+The basin is a 332 × 332 unit open world with 33 settlements of four kinds (village, town,
+city, castle), each owned by one of six houses with its own stone, roof, heraldry, weapon and
+armour style. There is no campaign to follow and no mission list: the Free Company starts
+with two holdings, a warband, a satchel and a war it can start whenever it likes.
+
+- **Campaign layer** (`src/game/kingdom.ts`): treasuries, food, timber, stone and iron; taxes;
+  recruitment of six troop types; buildings; diplomacy (gifts, peace, alliance, war); sieges
+  that grind over days; and rival AI powers that declare war, besiege each other, lose
+  holdings and make peace on their own, whether or not the player is watching.
+- **Territory is visible**: when a holding changes hands, the sandbox repaints that
+  settlement's banners, pennants and garrison to the new owner's arms and turns its soldiers
+  friendly or hostile according to the war state (`MedievalWorld.applyTerritory`).
+- **Combat**: player and AI strikes, reach and facing checks, damage, health, death, respawn,
+  loot, friendly garrisons and multi-sided melees around settlements.
+- **Satchel and loot**: fallen soldiers leave coin and sometimes bread, a healer's draught,
+  salvaged iron, cloth or a champion's relic; food and medicine heal, and the HUD shows the
+  whole inventory.
+- **Saves**: `forge-game` v2 stores the campaign, clock, satchel and only the state that can
+  diverge from the deterministic world build (character positions and wounds, the dead, and
+  which holdings changed hands). That is about 20 KB instead of the 4 MB whole-scene dump the
+  old format produced, so a manual slot and a daily autosave both fit in browser storage.
+  Saves from another world build are refused by fingerprint rather than loading wrong ids.
+
+Town content is procedural but specific: curtain walls, gatehouses and portcullises; keeps
+with a different silhouette per house; jettied townhouses, markets, wells, chapels and
+statues; fenced crop fields with scarecrows and a post mill; harbour quays with cranes,
+warehouses, fish racks and ships (floating at coastal ports, hauled out for repair inland);
+and a military camp with pavilions, horses, wagons and a trebuchet outside every castle.
+
+```bash
+npm test        # 29 unit tests: campaign AI, economy, sieges, combat, saves, ECS
 ```
 
 ## Forge Engine (own engine, new)

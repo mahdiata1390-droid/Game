@@ -38,3 +38,9 @@ release/
 
 android/app/*.jks
 android/app/*.keystore
+
+# Test/CI build output
+.test-build/
+playable/
+preview.log
+preview.pid

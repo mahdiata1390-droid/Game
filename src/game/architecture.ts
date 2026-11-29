@@ -9,6 +9,7 @@
 // be authored axis-aligned and dropped into the world at any rotation.
 
 import { ATLAS_TILE as T } from "../engine/textures";
+import { COAST_X } from "./geography";
 import type { House, Rgb } from "./houses";
 
 export type Site = {
@@ -18,6 +19,8 @@ export type Site = {
   z: number;
   owner: string;
   population: number;
+  /** a harbour district: quay, cranes and warehouses (ships if it is coastal) */
+  port?: boolean;
 };
 
 export type BlockRequest = {
@@ -743,6 +746,226 @@ function palisade(
   });
 }
 
+// ------------------------------------------------------- land and water works
+
+/**
+ * Fenced strips of ploughland with standing crop, a scarecrow and haystacks.
+ * Placed clear of the courtyard so a village reads as a place that lives off the
+ * land rather than a ring of houses on bare grass.
+ */
+function commonFields(p: Placer, house: House, random: () => number): void {
+  const cropTint: Rgb = [0.86, 0.78, 0.42];
+  for (let plot = 0; plot < 3; plot++) {
+    const px = -15 + plot * 13 + (random() - 0.5) * 2;
+    const pz = -20 - random() * 4;
+    const w = 9 + random() * 2;
+    const d = 7 + random() * 2;
+    for (const side of [-1, 1]) {
+      p("Field Fence", px, 0.45, pz + side * d / 2, w, 0.9, 0.14, [0.44, 0.34, 0.21], {
+        tile: T.WOOD, repeat: Math.max(2, Math.round(w / 2)),
+      });
+      p("Field Fence", px + side * w / 2, 0.45, pz, 0.14, 0.9, d, [0.44, 0.34, 0.21], {
+        tile: T.WOOD, repeat: Math.max(2, Math.round(d / 2)),
+      });
+    }
+    p("Ploughed Soil", px, 0.08, pz, w - 0.4, 0.1, d - 0.4, [0.62, 0.48, 0.34], {
+      tile: T.DIRT, repeat: 4,
+    });
+    for (let row = 0; row < 6; row++) {
+      const rz = pz - d / 2 + 0.9 + row * ((d - 1.8) / 5);
+      p("Crop Row", px, 0.34, rz, w - 1.6, 0.55, 0.7, cropTint, {
+        tile: T.GRASS, repeat: 3, emissive: 0.01,
+      });
+    }
+    // scarecrow: cross frame with a cloth tunic in the owner's colours
+    p("Scarecrow Post", px + w / 4, 1.1, pz, 0.14, 2.2, 0.14, [0.4, 0.3, 0.19], { tile: T.WOOD });
+    p("Scarecrow Arms", px + w / 4, 1.75, pz, 1.5, 0.12, 0.12, [0.4, 0.3, 0.19], { tile: T.WOOD });
+    p("Scarecrow Coat", px + w / 4, 1.5, pz, 0.7, 0.9, 0.2, house.cloth, { tile: T.CLOTH });
+    p("Scarecrow Head", px + w / 4, 2.28, pz, 0.34, 0.34, 0.34, [0.9, 0.8, 0.58], { tile: T.THATCH });
+  }
+  for (const [hx, hz] of [[8, -18], [-6, -26]] as Array<[number, number]>) {
+    p("Haystack", hx, 1.0, hz, 2.2, 2.0, 2.2, [0.95, 0.87, 0.62], { tile: T.THATCH });
+    p("Haystack Cap", hx, 2.1, hz, 1.6, 0.7, 1.6, [0.88, 0.78, 0.5], { tile: T.THATCH });
+  }
+  // A post mill grinding the harvest, the skyline of every decent village.
+  const mx = 14, mz = -26;
+  p("Mill Base", mx, 1.1, mz, 3.4, 2.2, 3.4, mul(house.stoneTint, 0.94), {
+    tile: T.RUBBLE, repeat: 2, solid: true,
+  });
+  p("Mill Body", mx, 4.2, mz, 3.0, 4.2, 3.0, [0.92, 0.88, 0.8], { tile: T.PLASTER, solid: true });
+  coneRoof(p, 2.3, 2.4, 6.3, T.THATCH, [1, 0.94, 0.8]);
+  for (let i = 0; i < 4; i++) {
+    const a = (i / 4) * Math.PI * 2;
+    p("Mill Sail", Math.sin(a) * 2.6, 7.2, Math.cos(a) * 2.6 + 1.0, 0.9, 3.4, 0.14, [0.9, 0.86, 0.74], {
+      tile: T.CLOTH, yaw: a, pitch: 0.16,
+    });
+  }
+  p("Mill Hub", mx, 7.2, mz + 1.0, 0.5, 0.5, 0.5, [0.36, 0.26, 0.16], { tile: T.OAK });
+}
+
+/**
+ * A working harbour: stone quay, timber jetty, crane, fish racks and
+ * warehouses. Coastal sites also get ships at anchor; inland "ports" are river
+ * quays, so their hulls are hauled out for repair instead of floating on grass.
+ */
+function harbour(p: Placer, house: House, coastal: boolean): void {
+  const stone = mul(house.stoneTint, 0.94);
+  p("Quay", 25, 0.35, 0, 16, 0.7, 24, stone, { tile: house.stone, repeat: 8, solid: true });
+  p("Quay Coping", 33, 0.62, 0, 0.9, 0.55, 24, mul(house.stoneTint, 1.06), {
+    tile: house.stone, repeat: 8,
+  });
+  for (let i = 0; i < 7; i++) {
+    p("Bollard", 32.2, 0.95, -10 + i * 3.3, 0.34, 0.8, 0.34, [0.3, 0.26, 0.2], { tile: T.OAK });
+  }
+
+  // jetty out over the water, or over the mud at a river quay
+  p("Jetty Deck", 34, 1.0, 7, 13, 0.24, 3.6, [0.6, 0.45, 0.3], { tile: T.WOOD, repeat: 7 });
+  for (const lx of [0, 4, 8, 12]) {
+    for (const side of [-1, 1]) {
+      p("Jetty Pile", 28 + lx, 0.5, 7 + side * 1.7, 0.28, 1.6, 0.28, [0.36, 0.27, 0.17], {
+        tile: T.OAK,
+      });
+    }
+  }
+
+  // treadwheel crane on the quay
+  p("Crane Housing", 20, 1.4, 6, 3.4, 1.6, 3.4, [0.5, 0.38, 0.24], { tile: T.WOOD, solid: true });
+  p("Crane Post", 20, 5.0, 6, 0.6, 6.6, 0.6, [0.42, 0.31, 0.2], { tile: T.OAK });
+  p("Crane Jib", 23.4, 7.4, 6, 6.4, 0.4, 0.4, [0.42, 0.31, 0.2], { tile: T.OAK, pitch: -0.1 });
+  p("Crane Rope", 26.2, 5.6, 6, 0.08, 3.8, 0.08, [0.82, 0.78, 0.64], { tile: T.CLOTH });
+  p("Crane Hook", 26.2, 3.6, 6, 0.4, 0.5, 0.4, [0.28, 0.29, 0.32], { tile: T.IRON });
+
+  // warehouses and fish racks
+  for (const z of [-8, -1]) {
+    p("Warehouse", 22, 2.2, z, 7.0, 4.4, 5.0, mul(house.stoneTint, 0.97), {
+      tile: house.style === "steppe" ? T.OAK : house.stone, repeat: 4, solid: true,
+    });
+    hipRoofAround(p, 22, z, 0, 3.8, 2.7, 1.8, 4.4, house.roof, house.roofTint);
+    p("Warehouse Door", 18.4, 1.6, z, 0.2, 3.0, 2.2, [0.32, 0.22, 0.14], { tile: T.OAK });
+    p("Warehouse Lamp", 18.3, 3.6, z, 0.3, 0.3, 0.3, [1, 0.82, 0.48], { emissive: 0.8 });
+  }
+  for (let i = 0; i < 4; i++) {
+    const z = 10 + i * 2.4;
+    p("Fish Rack Post", 18, 0.9, z, 0.16, 1.8, 0.16, [0.42, 0.32, 0.2], { tile: T.WOOD });
+    p("Fish Rack Rail", 18, 1.7, z, 0.16, 0.12, 2.2, [0.42, 0.32, 0.2], { tile: T.WOOD });
+    p("Drying Fish", 18, 1.45, z + 1.0, 0.5, 0.5, 0.12, [0.82, 0.76, 0.62], { tile: T.CLOTH });
+  }
+  for (const [bx, bz] of [[16, -12], [17.5, -12.8], [16.8, 13.5]] as Array<[number, number]>) {
+    p("Barrel", bx, 0.6, bz, 0.8, 1.0, 0.8, [0.5, 0.36, 0.22], { tile: T.OAK });
+    p("Barrel Hoop", bx, 0.85, bz, 0.88, 0.1, 0.88, [0.3, 0.28, 0.24], { tile: T.IRON });
+  }
+  for (const [cx2, cz2] of [[19, 12], [20.2, 12.4]] as Array<[number, number]>) {
+    p("Cargo Crate", cx2, 0.55, cz2, 1.0, 1.0, 1.0, [0.56, 0.4, 0.25], { tile: T.WOOD });
+  }
+
+  const ship = (sx: number, sz: number, yaw: number, scale: number): void => {
+    const hull: Rgb = [0.42, 0.3, 0.19];
+    p("Ship Hull", sx, 1.0 * scale, sz, 3.2 * scale, 1.5 * scale, 11 * scale, hull, {
+      tile: T.WOOD, repeat: 5, yaw, solid: true,
+    });
+    p("Ship Deck", sx, 1.85 * scale, sz, 2.8 * scale, 0.22 * scale, 9.4 * scale, [0.72, 0.58, 0.38], {
+      tile: T.WOOD, repeat: 6, yaw,
+    });
+    p("Ship Keel Line", sx, 0.35 * scale, sz, 3.0 * scale, 0.5 * scale, 10.4 * scale, [0.28, 0.2, 0.13], {
+      tile: T.OAK, yaw,
+    });
+    for (const end of [-1, 1]) {
+      p("Ship End Cast", sx + Math.cos(yaw) * end * 5.4 * scale, 1.9 * scale, sz - Math.sin(yaw) * end * 5.4 * scale,
+        2.4 * scale, 1.9 * scale, 1.2 * scale, hull, { tile: T.WOOD, yaw });
+    }
+    p("Mast", sx, 5.2 * scale, sz, 0.34 * scale, 7.0 * scale, 0.34 * scale, [0.4, 0.3, 0.19], {
+      tile: T.OAK, yaw,
+    });
+    p("Yard", sx, 7.0 * scale, sz, 0.2 * scale, 0.2 * scale, 7.6 * scale, [0.4, 0.3, 0.19], {
+      tile: T.OAK, yaw,
+    });
+    p("Sail", sx, 5.4 * scale, sz, 0.1 * scale, 3.8 * scale, 6.4 * scale, [0.94, 0.9, 0.8], {
+      tile: T.CLOTH, emissive: 0.04, yaw,
+    });
+    p("Ship Pennant", sx, 8.9 * scale, sz, 0.06, 0.9 * scale, 1.3 * scale, house.banner, {
+      tile: house.heraldry, emissive: 0.05, yaw,
+    });
+    for (let i = 0; i < 5; i++) {
+      const oar = -4 + i * 2;
+      p("Oar", sx + Math.cos(yaw) * oar, 1.2 * scale, sz - Math.sin(yaw) * oar,
+        4.6 * scale, 0.14, 0.2, [0.55, 0.42, 0.26], { tile: T.OAK, yaw });
+    }
+  };
+
+  if (coastal) {
+    ship(38, -6, 0.12, 1);
+    ship(40, 12, -0.2, 0.88);
+  } else {
+    // hauled out on the quay for caulking
+    p("Boat Cradle", 27, 0.95, -6, 3.0, 0.4, 6.0, [0.4, 0.3, 0.19], { tile: T.OAK });
+    ship(27, -6, 0.02, 0.55);
+    p("Boat Cradle", 27, 0.95, 13, 2.4, 0.4, 5.0, [0.4, 0.3, 0.19], { tile: T.OAK });
+    ship(27, 13, -0.05, 0.46);
+  }
+}
+
+/**
+ * A field camp outside a castle: pavilions, a picket line of horses, wagons and
+ * a siege engine under construction. It is the closest thing the sandbox has to
+ * a siege environment, and it makes a castle look like it is at war.
+ */
+function militaryCamp(p: Placer, house: House): void {
+  const cx = -24, cz = 6;
+  const tent = (tx: number, tz: number, yaw: number, w: number, h: number, d: number): void => {
+    for (const side of [-1, 1]) {
+      p("Camp Tent", tx, h * 0.5, tz + side * d * 0.24, w, h, d * 0.6, [0.9, 0.86, 0.76], {
+        tile: T.CLOTH, repeat: 3, yaw, pitch: side * 0.5, solid: side === -1,
+      });
+    }
+    p("Camp Tent Seam", tx, h * 0.62, tz, w * 0.9, h * 0.5, 0.1, house.banner, {
+      tile: house.heraldry, yaw, emissive: 0.04,
+    });
+    p("Camp Tent Pole", tx, h * 1.08, tz, 0.1, 0.5, 0.1, [0.34, 0.24, 0.16], { tile: T.OAK });
+  };
+  tent(cx, cz, 0.2, 4.2, 2.6, 3.4);
+  tent(cx + 5.6, cz + 2.2, -0.35, 3.4, 2.2, 2.8);
+  tent(cx - 1.0, cz + 6.2, 0.5, 3.0, 2.0, 2.6);
+
+  for (let i = 0; i < 6; i++) {
+    const hx = cx + 9.5 + (i % 3) * 1.9;
+    const hz = cz - 2.4 + Math.floor(i / 3) * 2.2;
+    p("Picket Post", hx, 0.6, hz, 0.16, 1.2, 0.16, [0.4, 0.3, 0.19], { tile: T.WOOD });
+    p("Picket Rope", hx, 1.0, hz + 1.1, 0.06, 0.06, 2.2, [0.8, 0.74, 0.6], { tile: T.CLOTH });
+    p("Horse Body", hx, 1.25, hz, 0.9, 0.9, 2.2, [0.44, 0.3, 0.2], { tile: T.WOOD });
+    p("Horse Neck", hx, 1.75, hz + 1.2, 0.5, 0.9, 0.7, [0.44, 0.3, 0.2], { tile: T.WOOD, pitch: 0.3 });
+    p("Horse Head", hx, 2.15, hz + 1.6, 0.42, 0.5, 0.8, [0.5, 0.35, 0.23], { tile: T.WOOD });
+  }
+
+  // supply wagons
+  for (const [wx, wz] of [[cx + 4, cz - 7], [cx + 8, cz - 8]] as Array<[number, number]>) {
+    p("Wagon Bed", wx, 1.0, wz, 3.4, 0.3, 1.8, [0.48, 0.34, 0.21], { tile: T.WOOD });
+    p("Wagon Load", wx, 1.35, wz, 3.0, 0.7, 1.5, [0.62, 0.52, 0.32], { tile: T.THATCH });
+    for (const side of [-1, 1]) {
+      p("Wagon Wheel", wx + side * 1.1, 0.6, wz + 0.95, 0.95, 0.95, 0.16, [0.34, 0.24, 0.16], {
+        tile: T.OAK,
+      });
+    }
+  }
+
+  // trebuchet under construction: frame, beam, counterweight, sling
+  const tx = cx - 5, tz = cz + 10;
+  p("Siege Base", tx, 0.5, tz, 5.0, 1.0, 3.0, [0.44, 0.33, 0.21], { tile: T.OAK, solid: true });
+  for (const side of [-1, 1]) {
+    p("Siege A-Frame", tx, 2.4, tz + side * 1.2, 0.4, 4.6, 0.4, [0.46, 0.34, 0.22], {
+      tile: T.OAK, pitch: 0.14,
+    });
+  }
+  p("Siege Axle", tx, 4.5, tz, 0.3, 0.3, 2.6, [0.3, 0.28, 0.24], { tile: T.IRON });
+  p("Siege Beam", tx - 2.4, 5.6, tz, 9.2, 0.42, 0.42, [0.5, 0.37, 0.23], { tile: T.OAK, pitch: -0.22 });
+  p("Counterweight", tx + 3.2, 4.4, tz, 2.0, 2.0, 2.0, [0.42, 0.4, 0.38], { tile: T.RUBBLE });
+  p("Sling", tx - 6.4, 3.4, tz, 0.1, 3.4, 0.1, [0.82, 0.76, 0.6], { tile: T.CLOTH });
+  for (let i = 0; i < 3; i++) {
+    p("Siege Stone", tx - 6.4, 1.5 + i * 0.5, tz + 0.9, 0.8, 0.8, 0.8, [0.88, 0.88, 0.84], {
+      tile: T.RUBBLE,
+    });
+  }
+}
+
 // ------------------------------------------------------------- settlement API
 
 export function buildSettlement(b: Builder, site: Site, house: House): void {
@@ -758,13 +981,19 @@ export function buildSettlement(b: Builder, site: Site, house: House): void {
 
   if (site.kind === "castle") {
     buildCastle(p, house);
+    militaryCamp(p, house);
   } else if (site.kind === "city") {
     buildCity(p, house, random);
+    commonFields(p, house, random);
   } else if (site.kind === "town") {
     buildTown(p, house, random);
+    commonFields(p, house, random);
   } else {
     buildVillage(p, house, random);
+    commonFields(p, house, random);
   }
+
+  if (site.port) harbour(p, house, site.x > COAST_X - 45);
 }
 
 function buildCastle(p: Placer, house: House): void {

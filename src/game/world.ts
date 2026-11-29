@@ -10,7 +10,8 @@ import type { Camera, Instance, Light } from "../engine/renderer";
 import { buildSettlement as buildSettlementGeometry } from "./architecture";
 import type { SfxId } from "../engine/audio";
 import { emitFigure } from "./figures";
-import { CHAMPIONS, houseOf, unitTitle, WEAPON_PROFILE } from "./houses";
+import { CHAMPIONS, houseOf, unitTitle, WEAPON_PROFILE, type HouseId } from "./houses";
+import { ITEMS, rollLoot, type ItemId } from "./items";
 import { COAST_X, MAP_HALF, SITES, type Site } from "./geography";
 import { Kingdom } from "./kingdom";
 
@@ -56,6 +57,9 @@ export type Unit = {
 
 export type Meta = { name: string; group: string };
 
+/** Bump whenever the generated world changes, so old saves are refused. */
+const WORLD_BUILD = "forge-world-2";
+
 const SETTLEMENTS = SITES;
 
 type SettlementDef = Site;
@@ -81,6 +85,10 @@ export class MedievalWorld {
   gold = 250;
   day = 1;
   hour = 8;
+  /** what the player has looted or been given, keyed by item id */
+  inventory: Record<ItemId, number> = { bread: 2, potion: 1, iron: 0, cloth: 0, relic: 0 };
+  /** entities removed by combat, so a save keeps them dead */
+  readonly fallen = new Set<Entity>();
   aliveAllies = 0;
   aliveEnemies = 0;
   log = "Click or press Space to strike.";
@@ -96,6 +104,12 @@ export class MedievalWorld {
    */
   private bodyGrid = new Map<string, Entity[]>();
   private bodyGridAge = 0;
+  /** per settlement: the blocks whose cloth carries the owner's arms */
+  private siteBlocks = new Map<string, Entity[]>();
+  /** per settlement: the soldiers and townsfolk standing in it */
+  private siteGarrisons = new Map<string, Entity[]>();
+  /** last owner the sandbox has drawn, so a capture can be repainted */
+  private siteOwners = new Map<string, HouseId>();
   /** previous positions, so figures know whether they are walking */
   private lastPositions = new Map<Entity, { x: number; z: number }>();
 
@@ -116,6 +130,88 @@ export class MedievalWorld {
     this.day += 1;
     this.hour = 8;
     this.kingdom.advanceDay();
+    // The council map and the basin are the same world: a holding that changed
+    // hands overnight must fly its new banner before the player walks in.
+    this.applyTerritory();
+  }
+
+  /**
+   * Repaint every settlement whose owner changed in the campaign: banners and
+   * pennants take the new house's arms, and its garrison turns to face the
+   * company as friend or foe depending on whether their power is at war.
+   */
+  applyTerritory(): void {
+    let changed = false;
+    for (const site of SETTLEMENTS) {
+      const holding = this.kingdom.holding(site.id);
+      if (!holding) continue;
+      const previous = this.siteOwners.get(site.id) ?? (site.owner as HouseId);
+      if (previous === holding.owner) continue;
+      this.siteOwners.set(site.id, holding.owner);
+      const oldHouse = houseOf(previous);
+      const newHouse = houseOf(holding.owner);
+
+      for (const id of this.siteBlocks.get(site.id) ?? []) {
+        const a = this.world.get<Appearance>(id, "Appearance");
+        if (!a) continue;
+        // Only the heraldry cloth changes: the town keeps its own masonry and
+        // roofline, which is what a captured town actually looks like.
+        if (a.tile === oldHouse.heraldry) {
+          a.tile = newHouse.heraldry;
+          a.r = newHouse.banner[0];
+          a.g = newHouse.banner[1];
+          a.b = newHouse.banner[2];
+        }
+        if (a.tile === oldHouse.stone) a.tile = newHouse.stone;
+      }
+
+      const atWar = this.kingdom.isAtWar(this.kingdom.player, holding.owner);
+      for (const id of this.siteGarrisons.get(site.id) ?? []) {
+        const c = this.world.get<Character>(id, "Character");
+        const a = this.world.get<Appearance>(id, "Appearance");
+        if (!c || !a) continue;
+        c.house = holding.owner;
+        c.faction = holding.owner === this.kingdom.player || !atWar ? "ally" : "enemy";
+        a.r = newHouse.banner[0];
+        a.g = newHouse.banner[1];
+        a.b = newHouse.banner[2];
+      }
+
+      this.log = `${site.name} now answers to ${newHouse.name}.`;
+      changed = true;
+    }
+    if (changed) {
+      this.countLiving();
+    }
+  }
+
+  /** Use a satchel item on the player. Returns the log line that resulted. */
+  useItem(id: ItemId): string {
+    const item = ITEMS[id];
+    const count = this.inventory[id] ?? 0;
+    if (count <= 0) {
+      this.log = `No ${item.name.toLowerCase()} left in the satchel.`;
+      return this.log;
+    }
+    if (item.heal <= 0) {
+      this.log = `${item.name} is trade goods, not something you can eat or drink.`;
+      return this.log;
+    }
+    const c = this.world.get<Character>(this.player, "Character");
+    if (!c) {
+      this.log = "There is no one to use that on.";
+      return this.log;
+    }
+    if (c.hp >= c.maxHp) {
+      this.log = `You are unhurt; keep the ${item.name.toLowerCase()} for later.`;
+      return this.log;
+    }
+    const before = c.hp;
+    c.hp = Math.min(c.maxHp, c.hp + item.heal);
+    this.inventory[id] = count - 1;
+    this.log = `You use the ${item.name.toLowerCase()} and recover ${Math.round(c.hp - before)} health.`;
+    this.onSound?.("page");
+    return this.log;
   }
 
   /** The player entity, or 0 when a loaded scene does not contain one. */
@@ -258,11 +354,12 @@ export class MedievalWorld {
 
   private buildSettlement(s: SettlementDef): void {
     const house = houseOf(s.owner);
+    const blocks: Entity[] = [];
 
     buildSettlementGeometry(
       {
         block: (request) => {
-          this.add(
+          const id = this.add(
             request.name, request.group,
             request.x, request.y, request.z,
             request.sx, request.sy, request.sz,
@@ -279,29 +376,33 @@ export class MedievalWorld {
                 : undefined,
             },
           );
+          blocks.push(id);
         },
         random: () => this.random(),
       },
       s,
       house,
     );
+    this.siteBlocks.set(s.id, blocks);
+    this.siteOwners.set(s.id, s.owner as HouseId);
+    const garrison: Entity[] = [];
 
     // Garrison: soldiers of the owning house carrying its signature weapon.
     const guards = s.kind === "castle" ? 5 : s.kind === "city" ? 4 : s.kind === "town" ? 2 : 1;
     for (let i = 0; i < guards; i++) {
       const a = (i / guards) * Math.PI * 2 + 0.35;
       const radius = s.kind === "castle" ? 11.5 : s.kind === "city" ? 10.5 : 6.5;
-      this.addCharacter(
+      garrison.push(this.addCharacter(
         `${s.name} ${unitTitle("ally", i)}`, "ally",
         s.x + Math.sin(a) * radius, s.z + Math.cos(a) * radius,
         s.kind === "castle" ? 85 : 65, s.owner,
-      );
+      ));
     }
 
     // Every castle and city is held by a named commander.
     if (s.kind === "castle" || s.kind === "city") {
       const champion = `${CHAMPIONS[s.owner] ?? "Warden"} of ${s.name}`;
-      this.addCharacter(champion, "ally", s.x + 2.2, s.z + 2.6, 150, s.owner);
+      garrison.push(this.addCharacter(champion, "ally", s.x + 2.2, s.z + 2.6, 150, s.owner));
     }
 
     // Civilians: the reason a town looks inhabited rather than garrisoned.
@@ -309,12 +410,13 @@ export class MedievalWorld {
     for (let i = 0; i < residents; i++) {
       const a = this.random() * Math.PI * 2;
       const radius = s.kind === "village" ? 3.4 : 5.6;
-      this.addCharacter(
+      garrison.push(this.addCharacter(
         `${s.name} Resident ${i + 1}`, "ally",
         s.x + Math.sin(a) * radius, s.z + Math.cos(a) * radius,
         40, s.owner, true,
-      );
+      ));
     }
+    this.siteGarrisons.set(s.id, garrison);
   }
 
   private buildForest(): void {
@@ -529,10 +631,17 @@ export class MedievalWorld {
     target.hp -= c.damage;
     this.world.require<Appearance>(best, "Appearance").flash = 1;
     if (target.hp <= 0) {
+      const house = target.house ?? "free_company";
+      const drop = rollLoot(this.random(), house);
       this.kill(best);
-      this.log = `${target.name} falls. +12 gold.`;
-      this.gold += 12;
-      this.onSound?.("armour");
+      this.gold += drop.gold;
+      if (drop.item) {
+        this.inventory[drop.item] += 1;
+        this.log = `${target.name} falls. +${drop.gold} gold, and ${ITEMS[drop.item].name.toLowerCase()} in the satchel.`;
+      } else {
+        this.log = `${target.name} falls. +${drop.gold} gold.`;
+      }
+      this.onSound?.("coins");
     } else {
       this.log = `You strike ${target.name} for ${c.damage}.`;
       this.onSound?.("sword-clash");
@@ -692,7 +801,28 @@ export class MedievalWorld {
   private kill(id: Entity): void {
     const c = this.world.require<Character>(id, "Character");
     c.hp = 0;
+    this.fallen.add(id);
     this.world.destroy(id);
+  }
+
+  /**
+   * Identity of this exact procedural build. Entity ids are stable because the
+   * world is authored deterministically, so a save is only valid against the
+   * build that produced it; any content change gets a new fingerprint.
+   */
+  fingerprint(): string {
+    let hash = 2166136261 >>> 0;
+    const names: string[] = [];
+    for (const id of this.world.query("Meta")) {
+      const meta = this.world.get<Meta>(id, "Meta");
+      if (meta) names.push(meta.name);
+    }
+    const text = `${WORLD_BUILD}:${this.world.counts().entities}:${names.join("|")}`;
+    for (let i = 0; i < text.length; i++) {
+      hash ^= text.charCodeAt(i);
+      hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    return `${WORLD_BUILD}-${this.world.counts().entities}-${hash.toString(36)}`;
   }
 
   private countLiving(): void {

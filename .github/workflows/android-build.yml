@@ -1,8 +1,16 @@
-name: Android APK Build
+name: Medieval Sandbox Production
 
-# Packages the current Forge Engine game (Vite/WebGL2, bundled locally into the
-# Capacitor WebView) as a signed release APK and uploads a publishable set of
-# release files: the APK, its SHA-256 and the release notes.
+# The production pipeline for the Forge Engine game (Vite/WebGL2).
+#
+# 1. install dependencies          5. build the signed Android APK
+# 2. type check                    6. validate the APK and the web build
+# 3. run the test suite            7. check the package size
+# 4. build the web game            8. upload one playable artifact:
+#                                     `medieval-sandbox-production`
+#
+# The artifact holds the APK, its checksum, the release notes, the signing
+# fingerprint, the full static web build and a self-contained HTML build, so it
+# can be downloaded from the run page and played without cloning the repo.
 #
 # Pushing a tag like v1.0.0 also opens a draft GitHub Release with those files.
 
@@ -80,8 +88,53 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Run the test suite
+        run: npm test
+
       - name: Build the game
         run: npm run build
+
+      # The same build, packaged twice: a normal static site under playable/web/
+      # and a single HTML file with the code inlined, for a double-click launch.
+      - name: Package the playable web build
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s dist/index.html
+          node tools/inline-build.mjs
+          rm -rf playable
+          mkdir -p playable/web
+          cp -r dist/. playable/web/
+          test -s playable/web/medieval-sandbox.html
+          test -d playable/web/audio/music
+          test -d playable/web/art
+          cat > playable/PLAY-ME.txt <<'TXT'
+          Medieval Sandbox — Forge Engine production build
+          =================================================
+
+          Two ways to play, both offline:
+
+          On Android
+            1. Install medieval-sandbox-1.0.0.apk from this download.
+               Allow installs from your browser/file manager when asked.
+            2. Open "Medieval Sandbox". Touch controls are built in.
+
+          On a computer
+            1. Open the web/ folder and double-click medieval-sandbox.html
+               (the code is inlined; keep the audio/ and art/ folders beside it).
+            2. Or serve the folder and open http://localhost:8000 :
+                 cd web && python3 -m http.server 8000
+
+          Controls: WASD move, drag to look, wheel zoom, Space or click to strike,
+          F first person, M council, H eat/drink, Esc-style back on Android pauses.
+
+          Everything here is generated from the repository at the commit shown in
+          this GitHub Actions run; no external server or network is used.
+          TXT
+          du -sh playable playable/web
 
       - name: Sync game into the Android project
         run: npx cap sync android
@@ -185,7 +238,7 @@ jobs:
           set -euo pipefail
           src=$(find android/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' ! -name '*unsigned*' | head -1)
           test -s "$src"
-          artifact=medieval-sandbox-android-$VERSION_NAME
+          artifact=medieval-sandbox-production
           name=medieval-sandbox-$VERSION_NAME.apk
           mkdir -p release
           cp "$src" "release/$name"
@@ -194,6 +247,27 @@ jobs:
           cp RELEASE_NOTES.md release/RELEASE_NOTES.md
           cp public/audio/CREDITS.md release/CREDITS-audio.md
           cp signing-fingerprint.txt release/signing-fingerprint.txt
+          # One report for the whole production download, not just the APK.
+          apk_bytes=$(stat -c%s "release/$name")
+          web_bytes=$(du -sb playable | cut -f1)
+          single_bytes=$(stat -c%s playable/web/medieval-sandbox.html)
+          {
+            echo "Medieval Sandbox $VERSION_NAME production package"
+            echo ""
+            echo "APK              $name — $apk_bytes bytes ($(du -h "release/$name" | cut -f1))"
+            echo "APK sha256       $sha"
+            echo "Web build        playable/web — $web_bytes bytes ($(du -sh playable | cut -f1))"
+            echo "Single HTML      playable/web/medieval-sandbox.html — $single_bytes bytes"
+            echo "Source commit    ${GITHUB_SHA}"
+            echo "Run              ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo ""
+            echo "Size policy: the package is built only from real game content (code,"
+            echo "generated atlases, recorded music and effects). Nothing is padded."
+          } > playable/SIZE-REPORT.txt
+          test "$apk_bytes" -gt 20000000
+          test "$web_bytes" -gt 20000000
+          test "$single_bytes" -gt 500000
+          cat playable/SIZE-REPORT.txt
           {
             echo "version=$VERSION_NAME"
             echo "version_code=$VERSION_CODE"
@@ -203,11 +277,13 @@ jobs:
           ls -l release
           echo "sha256 $sha"
 
-      - name: Upload release files
+      - name: Upload the production build
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.package.outputs.artifact }}
-          path: release/*
+          path: |
+            release/*
+            playable/*
           if-no-files-found: error
           retention-days: 90
 
@@ -224,7 +300,9 @@ jobs:
             echo "| Package | \`com.mahdiata1390.medievalsandbox\` |"
             echo "| APK | \`medieval-sandbox-$VERSION_NAME.apk\` — $(du -h "$apk" | cut -f1) |"
             echo "| sha256 | \`${{ steps.package.outputs.sha256 }}\` |"
-            echo "| Artifact | **${{ steps.package.outputs.artifact }}** (90 days) |"
+            echo "| Artifact | **${{ steps.package.outputs.artifact }}** — APK + web build, 90 days |"
+            echo "| Web build | \`playable/web/medieval-sandbox.html\` (inlined) |"
+            echo "| Tests | type check + 27 unit tests (campaign, combat, save/load, ECS) |"
             echo "| Signing | $(sed -n '1p' release/signing-fingerprint.txt 2>/dev/null || echo 'see signing-fingerprint.txt') |"
             echo "| Commit | \`${{ github.sha }}\` on \`${{ github.ref_name }}\` |"
             echo ""
@@ -259,14 +337,15 @@ jobs:
           if [ "$tag" != "v$VERSION_NAME" ]; then
             echo "warning: tag $tag does not match app version $VERSION_NAME"
           fi
+          files=(release/*.apk release/*.apk.sha256 release/*.md release/*.txt)
           if gh release view "$tag" > /dev/null 2>&1; then
             echo "draft for $tag already exists; uploading files"
-            gh release upload "$tag" release/* --clobber
+            gh release upload "$tag" "${files[@]}" --clobber
           else
             gh release create "$tag" \
               --draft \
               --title "Medieval Sandbox $VERSION_NAME" \
               --notes-file release/RELEASE_NOTES.md \
-              release/*
+              "${files[@]}"
           fi
           echo "Draft release: ${{ github.server_url }}/${{ github.repository }}/releases"

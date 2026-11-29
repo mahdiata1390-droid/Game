@@ -158,6 +158,31 @@ html, body {
 .hud-grid strong { display: block; font-family: var(--serif); font-size: 15px; color: #f0e6cc; font-weight: 600; }
 .hud-log { margin-top: 8px; padding-top: 7px; border-top: 1px solid #2a2f39; color: #b9b2a3; font-size: 11px; line-height: 1.35; min-height: 15px; }
 
+/* Satchel: the loot the player is carrying, and the only HUD part you click. */
+.satchel {
+  margin-top: 8px; padding-top: 7px;
+  border-top: 1px solid #2a2f39;
+  pointer-events: auto;
+}
+.satchel-head {
+  display: flex; justify-content: space-between; align-items: baseline;
+  color: var(--muted); font-size: 10px; text-transform: uppercase;
+  letter-spacing: 0.08em; margin-bottom: 4px;
+}
+.satchel-head span:last-child {
+  color: var(--gold); text-transform: none; letter-spacing: 0; font-size: 11px;
+}
+.satchel-items { display: grid; gap: 3px; }
+.satchel-item {
+  display: flex; justify-content: space-between; gap: 6px; width: 100%;
+  font: inherit; font-size: 11px; text-align: left; color: #e6e2d8;
+  background: #20242c; border: 1px solid #303642; border-radius: 4px;
+  padding: 3px 6px; cursor: pointer;
+}
+.satchel-item:hover:not(:disabled) { background: #262b34; border-color: #6b5525; }
+.satchel-item:disabled { opacity: 0.45; cursor: default; }
+.satchel-count { color: var(--gold); font-variant-numeric: tabular-nums; }
+
 .boot {
   position: absolute; inset: 0; display: grid; place-items: center;
   background: radial-gradient(circle at 50% 45%, #1a2029, #0b0d10 70%);
@@ -689,6 +714,24 @@ body.touch .touch-council { right: 84px; }
 }
 
 body.touch .touch-audio { right: 152px; min-width: 42px; font-size: 14px; }
+body.touch .touch-heal { right: 214px; }
+body.touch .touch-bag { right: 276px; }
+
+/* On a phone the HUD stays short: the satchel is an overlay behind the Bag key. */
+/* backdrop-filter makes the HUD the containing block for fixed children, which
+   would pin the satchel overlay inside the small HUD box instead of the screen. */
+body.touch .hud { backdrop-filter: none; }
+body.touch .satchel {
+  display: none;
+  position: fixed; left: 10px; bottom: 12px; z-index: 8;
+  width: 210px; max-height: 52vh; overflow: auto;
+  padding: 8px 10px; margin: 0;
+  background: rgba(13, 15, 18, 0.9);
+  border: 1px solid rgba(216, 178, 90, 0.3);
+  border-radius: 8px;
+}
+body.touch .satchel.open { display: block; }
+body.touch .satchel-item { font-size: 11px; padding: 6px 7px; }
 
 @media (max-width: 900px) {
   .tab-banner { height: 110px; }

@@ -118,6 +118,32 @@ export type ChronicleEntry = {
   text: string;
 };
 
+/**
+ * The campaign's saved state. A scene file records the world you walk through;
+ * this records the war you are fighting in it, so loading a save restores the
+ * map, the treasuries and the chronicle instead of resetting them to day one.
+ */
+export type KingdomSnapshot = {
+  format: "forge-kingdom";
+  version: 1;
+  day: number;
+  taxRate: number;
+  notice: string;
+  chronicle: ChronicleEntry[];
+  holdings: Array<{
+    id: string;
+    owner: PowerId;
+    garrison: number;
+    walls: number;
+    market: number;
+    farms: number;
+    unrest: number;
+    population: number;
+    siege: { by: PowerId; progress: number } | null;
+  }>;
+  powers: Record<PowerId, Power>;
+};
+
 const WAR_NAMES = ["the War of the Long Ford", "the Salt War", "the Glen Rising", "the Winter March"];
 
 function mulberry(seed: number): () => number {
@@ -463,6 +489,101 @@ export class Kingdom {
     return this.ok(text);
   }
 
+  // ----------------------------------------------------------------- snapshot
+
+  /** Everything the campaign owns, in plain JSON, for a save file. */
+  snapshot(): KingdomSnapshot {
+    return JSON.parse(JSON.stringify({
+      format: "forge-kingdom",
+      version: 1,
+      day: this.day,
+      taxRate: this.taxRate,
+      notice: this.notice,
+      chronicle: this.chronicle,
+      holdings: this.holdings.map((holding) => ({
+        id: holding.id,
+        owner: holding.owner,
+        garrison: holding.garrison,
+        walls: holding.walls,
+        market: holding.market,
+        farms: holding.farms,
+        unrest: holding.unrest,
+        population: holding.population,
+        siege: holding.siege ? { ...holding.siege } : null,
+      })),
+      powers: this.powers,
+    })) as KingdomSnapshot;
+  }
+
+  /**
+   * Restore a saved campaign. Anything malformed is ignored rather than thrown,
+   * so a save written by an older build still loads with the current defaults.
+   */
+  restore(snapshot: KingdomSnapshot | null | undefined): boolean {
+    if (!snapshot || snapshot.format !== "forge-kingdom") return false;
+    const finite = (value: unknown, fallback: number, min = 0, max = 1e9): number => {
+      const n = typeof value === "number" && Number.isFinite(value) ? value : fallback;
+      return Math.max(min, Math.min(max, n));
+    };
+    const knownPower = (value: unknown): value is PowerId =>
+      typeof value === "string" && value in HOUSES;
+
+    this.day = Math.max(1, Math.round(finite(snapshot.day, this.day)));
+    this.taxRate = finite(snapshot.taxRate, this.taxRate, 0.05, 0.6);
+    if (typeof snapshot.notice === "string") this.notice = snapshot.notice;
+    if (Array.isArray(snapshot.chronicle)) {
+      this.chronicle.length = 0;
+      this.chronicle.push(
+        ...snapshot.chronicle
+          .filter((entry) => entry && typeof entry.text === "string")
+          .slice(0, 60)
+          .map((entry) => ({
+            day: Math.max(1, Math.round(finite(entry.day, 1))),
+            kind: entry.kind,
+            text: entry.text,
+          })),
+      );
+    }
+
+    for (const saved of snapshot.holdings ?? []) {
+      const holding = this.holding(saved.id);
+      if (!holding) continue;
+      if (knownPower(saved.owner)) holding.owner = saved.owner;
+      holding.garrison = Math.round(finite(saved.garrison, holding.garrison, 0));
+      holding.walls = Math.round(finite(saved.walls, holding.walls, 0, 12));
+      holding.market = Math.round(finite(saved.market, holding.market, 0, 12));
+      holding.farms = Math.round(finite(saved.farms, holding.farms, 0, 12));
+      holding.unrest = finite(saved.unrest, holding.unrest, 0, 100);
+      holding.population = Math.round(finite(saved.population, holding.population, 40));
+      holding.siege = saved.siege && knownPower(saved.siege.by)
+        ? { by: saved.siege.by, progress: finite(saved.siege.progress, 0, 0, 99.9) }
+        : null;
+    }
+
+    for (const id of Object.keys(HOUSES) as PowerId[]) {
+      const saved = snapshot.powers?.[id];
+      const power = this.powers[id];
+      if (!saved) continue;
+      power.gold = Math.round(finite(saved.gold, power.gold));
+      power.food = Math.round(finite(saved.food, power.food));
+      power.timber = Math.round(finite(saved.timber, power.timber));
+      power.stone = Math.round(finite(saved.stone, power.stone));
+      power.iron = Math.round(finite(saved.iron, power.iron));
+      power.renown = Math.round(finite(saved.renown, power.renown));
+      power.troops = { ...blankTroops(), ...(saved.troops ?? {}) };
+      for (const key of TROOP_ORDER) {
+        power.troops[key] = Math.round(finite(power.troops[key], 0));
+      }
+      for (const other of Object.keys(HOUSES) as PowerId[]) {
+        power.opinion[other] = finite(saved.opinion?.[other], power.opinion[other] ?? 0, -100, 100);
+      }
+      power.atWar = Array.isArray(saved.atWar)
+        ? saved.atWar.filter((other) => knownPower(other) && other !== id)
+        : [];
+    }
+    return true;
+  }
+
   // --------------------------------------------------------------------- tick
 
   advanceDay(): void {
@@ -562,6 +683,26 @@ export class Kingdom {
 
   private tickAi(): void {
     const ids = (Object.keys(HOUSES) as PowerId[]).filter((id) => id !== this.player);
+
+    // Rivalries have to fray on their own. Without this drift every power sat at
+    // its opening opinion forever, so the "war if opinion < -15" rule below could
+    // never fire and the map only ever moved when the player moved it.
+    if (this.random() < 0.55) {
+      const a = ids[Math.floor(this.random() * ids.length)];
+      let b = ids[Math.floor(this.random() * ids.length)];
+      if (b === a) b = ids[(ids.indexOf(a) + 1) % ids.length];
+      const friction = 4 + Math.round(this.random() * 8);
+      const cap = (value: number) => Math.max(-100, Math.min(100, value));
+      this.powers[a].opinion[b] = cap(this.powers[a].opinion[b] - friction);
+      this.powers[b].opinion[a] = cap(this.powers[b].opinion[a] - friction);
+      if (this.random() < 0.1) {
+        this.record(
+          "diplomacy",
+          `A border dispute between ${this.powers[a].name} and ${this.powers[b].name} sours their relations.`,
+        );
+      }
+    }
+
     if (this.random() < 0.22) {
       const a = ids[Math.floor(this.random() * ids.length)];
       const b = ids[Math.floor(this.random() * ids.length)];

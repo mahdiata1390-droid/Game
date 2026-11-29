@@ -3,7 +3,6 @@ import "../styles.css";
 import { createAtlasTexture } from "../engine/textures";
 import { Input } from "../engine/input";
 import { Renderer, type Instance } from "../engine/renderer";
-import { loadScene, parseScene, serializeWorld, type SceneFile } from "../engine/scene";
 import type { Entity } from "../engine/ecs";
 import registryJson from "../../packs/registry.json";
 import {
@@ -17,8 +16,15 @@ import {
 import { Council } from "./council";
 import { AudioDirector } from "../engine/audio";
 import { COAST_X } from "../game/geography";
+import { ITEMS, ITEM_ORDER, type ItemId } from "../game/items";
+import { restoreGame, serializeGame } from "../game/save";
 
-const SCENE_KEY = "forge.scene.v1";
+/** The player's deliberate save slot. */
+const GAME_KEY = "forge.game.v1";
+/** Written once per in-game day; never allowed to clobber the manual slot. */
+const AUTOSAVE_KEY = "forge.game.autosave.v1";
+/** Scenes written by builds that only saved the entity list. */
+const LEGACY_SCENE_KEY = "forge.scene.v1";
 
 function $<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -55,9 +61,18 @@ const audio = new AudioDirector();
 let playing = false;
 let selected: Entity | null = null;
 let filter = "";
+/** last day the game has persisted, so a new day autosaves exactly once */
+let lastDaySeen = 1;
+/** cheap change detector so the satchel DOM is only rebuilt when it changes */
+let satchelKey = "";
 
 function setStatus(message: string): void {
   statusEl.textContent = message;
+}
+
+/** Keep the console handle pointing at the world currently being played. */
+function publishHandle(): void {
+  (window as unknown as { forge?: unknown }).forge = { game, rig, renderer, input };
 }
 
 function start(): void {
@@ -73,16 +88,18 @@ function start(): void {
   game.onSound = (id) => audio.play(id);
   audio.setMusic("overworld");
   refreshWorldUI();
+  renderSatchel();
+  lastDaySeen = game.day;
   boot.classList.add("hidden");
   initTouchControls();
   initCouncil();
-  setStatus("World ready — press Play to take command.");
-  // Development-only handle so the world can be staged and inspected from the
-  // console. Production builds strip it.
-  const dev = (import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV === true;
-  if (dev) {
-    (window as unknown as { forge?: unknown }).forge = { game, rig, renderer };
-  }
+  // The sandbox is the product, not the editor: it starts live so opening the
+  // build puts you straight into the world. Pause is one button away.
+  setPlaying(true);
+  setStatus("World ready — the basin is running.");
+  // Console handle for staging, inspecting and automated smoke tests. It only
+  // exposes the running objects; it does not let the browser change the build.
+  publishHandle();
   requestAnimationFrame(frame);
 }
 
@@ -234,40 +251,87 @@ function renderInspector(): void {
 
 // ------------------------------------------------------------- scene actions
 
-function saveScene(): void {
+function saveGame(autosave = false): void {
   try {
-    const scene = serializeWorld(game.world);
-    localStorage.setItem(SCENE_KEY, JSON.stringify(scene));
-    setStatus(`Saved ${scene.entities.length} entities to local storage.`);
+    const raw = serializeGame(game);
+    localStorage.setItem(autosave ? AUTOSAVE_KEY : GAME_KEY, raw);
+    setStatus(
+      autosave
+        ? `Autosaved day ${game.day} in the background.`
+        : `Saved day ${game.day}: ${game.gold} gold, ${Math.round(raw.length / 1024)} KiB.`,
+    );
   } catch (error) {
     setStatus(`Save failed: ${(error as Error).message}`);
   }
 }
 
 function loadSavedScene(): void {
-  const raw = localStorage.getItem(SCENE_KEY);
+  const manual = localStorage.getItem(GAME_KEY);
+  const raw = manual ?? localStorage.getItem(AUTOSAVE_KEY) ?? localStorage.getItem(LEGACY_SCENE_KEY);
   if (!raw) {
-    setStatus("No saved scene yet — press Save scene first.");
+    setStatus("No save yet — the company has not camped here before.");
     return;
   }
   try {
-    const scene: SceneFile = parseScene(raw);
-    const next = new MedievalWorld(false);
-    loadScene(next.world, scene);
-    const player = next.findPlayer();
-    if (!player) throw new Error("scene has no player entity");
-    next.player = player;
-    next.refresh();
+    const next = restoreGame(raw, (id) => audio.play(id));
     game = next;
-    game.onSound = (id) => audio.play(id);
-    playing = false;
-    syncPlayButtons();
+    // A loaded game is a game you wanted to play, not a paused inspector.
+    setPlaying(true);
     refreshWorldUI();
     initCouncil();
-    setStatus(`Loaded ${scene.entities.length} entities.`);
+    lastDaySeen = game.day;
+    updateHud();
+    publishHandle();
+    setStatus(
+      `${manual ? "Loaded your save" : "Loaded the day autosave"}: day ${game.day}, ` +
+        `${game.kingdom.playerHoldings.length} holdings, ${game.gold} gold.`,
+    );
   } catch (error) {
     setStatus(`Load failed: ${(error as Error).message}`);
   }
+}
+
+// ---------------------------------------------------------------- inventory
+
+function renderSatchel(): void {
+  const container = $("satchel-items");
+  container.replaceChildren();
+  for (const id of ITEM_ORDER) {
+    const count = game.inventory[id] ?? 0;
+    const item = ITEMS[id];
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "satchel-item";
+    row.disabled = count <= 0 || item.heal <= 0;
+    const label = document.createElement("span");
+    label.className = "satchel-name";
+    label.textContent = item.name;
+    const amount = document.createElement("span");
+    amount.className = "satchel-count";
+    amount.textContent = `×${count}`;
+    row.title = item.blurb;
+    row.append(label, amount);
+    row.addEventListener("click", () => {
+      game.useItem(id);
+      renderSatchel();
+      updateHud();
+    });
+    container.append(row);
+  }
+  $("satchel-gold").textContent = `${game.gold} gold`;
+}
+
+function useFirstAid(): void {
+  const order: ItemId[] = ["potion", "bread"];
+  for (const id of order) {
+    if ((game.inventory[id] ?? 0) > 0) {
+      game.useItem(id);
+      renderSatchel();
+      updateHud();
+      return;
+    }
+  }
+  setStatus("Nothing to eat or drink in the satchel.");
 }
 
 function newWorld(): void {
@@ -277,6 +341,10 @@ function newWorld(): void {
   syncPlayButtons();
   refreshWorldUI();
   initCouncil();
+  lastDaySeen = game.day;
+  renderSatchel();
+  updateHud();
+  publishHandle();
   setStatus("New world generated.");
 }
 
@@ -293,6 +361,10 @@ function initCouncil(): void {
     },
     onEndDay: () => {
       game.advanceDay();
+      lastDaySeen = game.day;
+      renderSatchel();
+      updateHud();
+      saveGame(true);
       setStatus(`Day ${game.day}: the council has ruled.`);
     },
     onSfx: (id) => audio.play(id),
@@ -321,9 +393,14 @@ function toggleCouncil(): void {
 }
 
 window.addEventListener("keydown", (event) => {
-  if (event.code === "KeyM" && !(event.target instanceof HTMLInputElement)) {
+  if (event.target instanceof HTMLInputElement) return;
+  if (event.code === "KeyM") {
     event.preventDefault();
     toggleCouncil();
+  }
+  if (event.code === "KeyH") {
+    event.preventDefault();
+    useFirstAid();
   }
 });
 
@@ -356,6 +433,14 @@ function initTouchControls(): void {
   });
   $("touch-play").addEventListener("click", () => setPlaying(!playing));
   $("touch-audio").addEventListener("click", toggleAudio);
+  $("touch-heal").addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    useFirstAid();
+  });
+  $("touch-bag").addEventListener("click", () => {
+    const open = $("satchel").classList.toggle("open");
+    $("touch-bag").classList.toggle("active", open);
+  });
   setPlaying(true);
 }
 
@@ -389,7 +474,7 @@ $("btn-audio").addEventListener("click", toggleAudio);
 $("btn-council").addEventListener("click", openCouncil);
 $("btn-play").addEventListener("click", () => setPlaying(true));
 $("btn-stop").addEventListener("click", () => setPlaying(false));
-$("btn-save").addEventListener("click", saveScene);
+$("btn-save").addEventListener("click", () => saveGame());
 $("btn-load").addEventListener("click", loadSavedScene);
 $("btn-reset").addEventListener("click", newWorld);
 searchEl.addEventListener("input", () => {
@@ -476,6 +561,13 @@ function frame(now: number): void {
     game.cameraDistance(target, rig.yaw, rig.pitch, distance));
   game.update(dt, input, rig.facing, playing);
 
+  // A day passing is the natural save point: the campaign has just ticked and
+  // the player is somewhere they chose to be.
+  if (game.day !== lastDaySeen) {
+    lastDaySeen = game.day;
+    saveGame(true);
+  }
+
   instances.length = 0;
   game.buildInstances(instances, selected, now / 1000, camera.eye);
   renderer.begin(camera, game.light());
@@ -512,6 +604,12 @@ function updateHud(): void {
   hudWarband.textContent = String(game.aliveAllies);
   hudFoes.textContent = String(game.aliveEnemies);
   hudLog.textContent = game.log;
+
+  const key = `${game.gold}|${ITEM_ORDER.map((id) => game.inventory[id] ?? 0).join(",")}`;
+  if (key !== satchelKey) {
+    satchelKey = key;
+    renderSatchel();
+  }
 }
 
 // Audio may only start from a real gesture; the first tap or key starts the
