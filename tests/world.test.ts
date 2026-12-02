@@ -65,7 +65,11 @@ test("the player walks camera-relative and collides with walls", () => {
 
 test("a strike hits the enemy in front, damages it and drops loot", () => {
   const game = new MedievalWorld();
+  // A quiet corner away from the camp, so the warband cannot land the killing
+  // blow while the test is measuring the player's own strike and loot.
   const t = playerTransform(game);
+  t.x = -120;
+  t.z = -120;
   const target = game.addCharacter("Test Foe", "enemy", t.x, t.z + 2, 30, "eastern_tribes");
   const other = game.addCharacter("Test Bystander", "enemy", t.x, t.z - 2, 30, "eastern_tribes");
   t.yaw = 0; // faces +z
