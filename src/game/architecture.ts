@@ -11,6 +11,7 @@
 import { ATLAS_TILE as T } from "../engine/textures";
 import { COAST_X } from "./geography";
 import type { House, Rgb } from "./houses";
+import { archetypeOf, type SettlementArchetype } from "./biomes";
 
 export type Site = {
   name: string;
@@ -971,6 +972,8 @@ function militaryCamp(p: Placer, house: House): void {
 export function buildSettlement(b: Builder, site: Site, house: House): void {
   const p = frameAt(b, `Settlement · ${site.name}`, site.x, site.z, 0);
   const random = () => b.random();
+  const archetype = archetypeOf(site);
+  const damaged = site.kind === "castle" && hashName(site.name) % 2 === 0;
 
   // Courtyard paving shared by every settlement.
   const yard: Rgb = mul(house.stoneTint, 0.92);
@@ -980,7 +983,7 @@ export function buildSettlement(b: Builder, site: Site, house: House): void {
     });
 
   if (site.kind === "castle") {
-    buildCastle(p, house);
+    buildCastle(p, house, damaged);
     militaryCamp(p, house);
   } else if (site.kind === "city") {
     buildCity(p, house, random);
@@ -993,10 +996,429 @@ export function buildSettlement(b: Builder, site: Site, house: House): void {
     commonFields(p, house, random);
   }
 
+  settlementDistricts(p, house, random, site, archetype);
   if (site.port) harbour(p, house, site.x > COAST_X - 45);
 }
 
-function buildCastle(p: Placer, house: House): void {
+/** Stable, small string hash used to pick siege damage and district layouts. */
+function hashName(name: string): number {
+  let hash = 2166136261 >>> 0;
+  for (let i = 0; i < name.length; i++) {
+    hash ^= name.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return hash;
+}
+
+// ------------------------------------------------------------ district kit
+
+/** A working smithy: stone hearth, anvil, quenching trough, tool rack. */
+function smithy(p: Placer, house: House, x: number, z: number, yaw: number): void {
+  const c = Math.cos(yaw), s = Math.sin(yaw);
+  const at = (lx: number, lz: number): [number, number] => [x + lx * c + lz * s, z - lx * s + lz * c];
+  p("Smithy", x, 2.1, z, 5.6, 3.6, 4.2, mul(house.stoneTint, 0.96), {
+    tile: house.stone, repeat: 4, solid: true, yaw,
+  });
+  hipRoofAround(p, x, z, yaw, 3.1, 2.4, 1.7, 3.6, house.roof, house.roofTint);
+  p("Forge Chimney", x, 5.0, z, 1.1, 5.2, 1.1, mul(house.stoneTint, 0.9), {
+    tile: house.stone, repeat: 2, yaw,
+  });
+  const [fx, fz] = at(0, -2.5);
+  p("Forge Fire", fx, 0.9, fz, 1.3, 1.2, 1.1, [1, 0.56, 0.2], { emissive: 0.9, yaw });
+  const [ax, az] = at(1.5, -3.0);
+  p("Anvil Stump", ax, 0.4, az, 0.9, 0.8, 0.9, [0.4, 0.3, 0.2], { tile: T.OAK, yaw });
+  p("Anvil", ax, 1.0, az, 1.1, 0.4, 0.5, [0.36, 0.38, 0.42], { tile: T.IRON, yaw });
+  const [tx, tz] = at(-1.8, -2.7);
+  p("Quench Trough", tx, 0.42, tz, 1.6, 0.7, 0.8, [0.34, 0.3, 0.26], { tile: T.OAK, yaw });
+  const [wx, wz] = at(-2.4, 0.4);
+  p("Tool Rack", wx, 1.5, wz, 0.2, 2.6, 2.2, [0.42, 0.32, 0.2], { tile: T.WOOD, yaw });
+  for (let i = 0; i < 4; i++) {
+    const [hx, hz] = at(-2.4, -0.6 + i * 0.5);
+    p("Hanging Tool", hx, 1.7, hz, 0.1, 0.7, 0.16, [0.5, 0.52, 0.56], { tile: T.IRON, yaw });
+  }
+}
+
+/** Tavern with a lit sign, benches and a barrel yard. */
+function tavern(p: Placer, house: House, x: number, z: number, yaw: number): void {
+  const c = Math.cos(yaw), s = Math.sin(yaw);
+  const at = (lx: number, lz: number): [number, number] => [x + lx * c + lz * s, z - lx * s + lz * c];
+  p("Tavern", x, 2.5, z, 6.2, 4.8, 4.6, mul(house.stoneTint, 1.02), {
+    tile: house.stone, repeat: 4, solid: true, yaw,
+  });
+  hipRoofAround(p, x, z, yaw, 3.4, 2.6, 2.2, 4.8, house.roof, house.roofTint);
+  const [dx, dz] = at(0, 2.32);
+  p("Tavern Door", dx, 1.4, dz, 1.4, 2.6, 0.18, [0.3, 0.21, 0.13], { tile: T.OAK, yaw });
+  const [nx, nz] = at(2.0, 2.5);
+  p("Tavern Sign", nx, 3.2, nz, 0.9, 0.7, 0.12, house.banner, {
+    tile: house.heraldry, emissive: 0.06, yaw,
+  });
+  const [lx2, lz2] = at(-2.0, 2.4);
+  p("Tavern Lantern", lx2, 3.3, lz2, 0.28, 0.3, 0.28, [1, 0.82, 0.46], { emissive: 0.85, yaw });
+  for (let i = 0; i < 3; i++) {
+    const [bx, bz] = at(3.8, -1.0 + i * 1.1);
+    p("Tavern Barrel", bx, 0.55, bz, 0.72, 1.1, 0.72, [0.5, 0.36, 0.22], { tile: T.OAK, yaw });
+    p("Tavern Hoop", bx, 0.8, bz, 0.8, 0.09, 0.8, [0.3, 0.28, 0.24], { tile: T.IRON, yaw });
+  }
+  const [bx2, bz2] = at(-1.6, 3.2);
+  p("Tavern Bench", bx2, 0.5, bz2, 1.9, 0.2, 0.5, [0.5, 0.36, 0.22], { tile: T.WOOD, yaw });
+}
+
+/** Granary on staddle stones, with sacks and a loading cart. */
+function granary(p: Placer, house: House, x: number, z: number, yaw: number): void {
+  p("Granary", x, 2.6, z, 5.6, 4.2, 4.6, mul(house.stoneTint, 1.04), {
+    tile: house.stone, repeat: 4, solid: true, yaw,
+  });
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      p("Staddle Stone", x + sx * 2.2, 0.35, z + sz * 1.8, 0.4, 0.7, 0.4, [0.7, 0.68, 0.62], {
+        tile: T.RUBBLE, yaw,
+      });
+    }
+  }
+  hipRoofAround(p, x, z, yaw, 3.2, 2.7, 2.0, 4.2, house.roof, house.roofTint);
+  p("Granary Door", x, 1.8, z + 2.32, 1.6, 2.4, 0.18, [0.32, 0.23, 0.14], { tile: T.OAK, yaw });
+  for (let i = 0; i < 4; i++) {
+    p("Grain Sack", x - 3.6 + i * 0.9, 0.5, z + 3.0, 0.7, 0.9, 0.7, [0.86, 0.76, 0.54], {
+      tile: T.THATCH, yaw: yaw + i * 0.2,
+    });
+  }
+}
+
+/** Barracks with a drill yard, weapon rack and training posts. */
+function barracks(p: Placer, house: House, x: number, z: number, yaw: number): void {
+  p("Barracks", x, 2.2, z, 8.0, 4.4, 4.8, mul(house.stoneTint, 0.98), {
+    tile: house.stone, repeat: 5, solid: true, yaw,
+  });
+  hipRoofAround(p, x, z, yaw, 4.3, 2.8, 2.1, 4.4, house.roof, house.roofTint);
+  p("Barracks Door", x, 1.5, z + 2.42, 1.8, 2.8, 0.18, [0.3, 0.21, 0.14], { tile: T.OAK, yaw });
+  for (let i = 0; i < 4; i++) {
+    p("Weapon Rack Post", x - 5.4 + i * 1.5, 0.8, z + 4.4, 0.18, 1.6, 0.18, [0.42, 0.32, 0.2], {
+      tile: T.WOOD, yaw,
+    });
+    p("Racked Spear", x - 5.4 + i * 1.5, 1.7, z + 4.4, 0.1, 2.6, 0.1, [0.6, 0.46, 0.3], {
+      tile: T.OAK, pitch: 0.16, yaw,
+    });
+  }
+  for (let i = 0; i < 3; i++) {
+    p("Training Post", x + 3.4, 1.0, z + 4.0 + i * 1.4, 0.4, 2.0, 0.4, [0.46, 0.34, 0.22], {
+      tile: T.OAK, yaw,
+    });
+    p("Training Shield", x + 3.4, 1.3, z + 4.0 + i * 1.4, 0.9, 0.9, 0.12, house.banner, {
+      tile: house.heraldry, yaw,
+    });
+  }
+}
+
+/** Covered market hall with coloured awnings and produce crates. */
+function marketHall(p: Placer, house: House, x: number, z: number, random: () => number): void {
+  const width = 10, depth = 7;
+  p("Market Floor", x, 0.08, z, width, 0.14, depth, [0.78, 0.72, 0.6], {
+    tile: T.RUBBLE, repeat: 8,
+  });
+  for (let i = 0; i < 4; i++) {
+    for (const side of [-1, 1]) {
+      p("Market Post", x + side * (width / 2 - 0.6), 1.9, z - depth / 2 + 0.8 + i * 1.8,
+        0.3, 3.8, 0.3, [0.44, 0.34, 0.22], { tile: T.OAK });
+    }
+  }
+  p("Market Roof", x, 4.0, z, width + 1.2, 0.28, depth + 1.2, house.cloth, {
+    tile: T.CLOTH, repeat: 5,
+  });
+  p("Market Ridge", x, 4.2, z, width + 1.0, 0.16, 0.3, house.trim, { tile: T.BRONZE, emissive: 0.06 });
+  for (let i = 0; i < 3; i++) {
+    const sx = x - width / 4 + i * (width / 4);
+    p("Stall Table", sx, 0.9, z, 2.2, 0.24, 1.2, [0.5, 0.36, 0.22], { tile: T.WOOD });
+    p("Stall Awning", sx, 2.4, z, 2.4, 0.12, 1.8, i % 2 ? house.banner : house.cloth, {
+      tile: i % 2 ? house.heraldry : T.CLOTH, emissive: 0.03,
+    });
+    p("Produce Crate", sx, 0.45, z + 1.0, 0.8, 0.7, 0.7,
+      random() > 0.5 ? [0.82, 0.6, 0.24] : [0.46, 0.56, 0.3], { tile: T.WOOD });
+  }
+}
+
+/** A wayside shrine: four posts, a tiled canopy and a lit niche. */
+function waysideShrine(p: Placer, house: House, x: number, z: number, yaw: number): void {
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      p("Shrine Post", x + sx * 0.9, 1.0, z + sz * 0.9, 0.22, 2.0, 0.22, [0.46, 0.34, 0.22], {
+        tile: T.OAK, yaw,
+      });
+    }
+  }
+  p("Shrine Canopy", x, 2.2, z, 2.6, 0.22, 2.6, house.roofTint, { tile: house.roof, yaw });
+  p("Shrine Plinth", x, 0.5, z, 1.2, 0.8, 1.2, mul(house.stoneTint, 0.96), { tile: house.stone, yaw });
+  p("Shrine Offering", x, 0.9, z, 0.5, 0.32, 0.5, [0.94, 0.8, 0.4], {
+    tile: T.BRONZE, emissive: 0.4, yaw,
+  });
+}
+
+/** Orchard and apiary rows: real farm content around the farming villages. */
+function orchard(p: Placer, x: number, z: number, random: () => number): void {
+  for (let row = 0; row < 2; row++) {
+    for (let col = 0; col < 4; col++) {
+      const tx = x - 6 + col * 3.4;
+      const tz = z + row * 3.2;
+      p("Orchard Trunk", tx, 1.2, tz, 0.4, 2.4, 0.4, [0.46, 0.34, 0.22], {
+        tile: T.OAK, yaw: random(),
+      });
+      p("Orchard Crown", tx, 2.9, tz, 2.2, 1.8, 2.2, [0.56, 0.76, 0.36], {
+        tile: T.GRASS, repeat: 2, yaw: random(),
+      });
+      p("Orchard Fruit", tx, 3.3, tz + 0.6, 1.4, 0.9, 0.6, [0.9, 0.5, 0.22], {
+        tile: T.GRASS, emissive: 0.02,
+      });
+    }
+  }
+  for (let i = 0; i < 3; i++) {
+    p("Beehive", x + 7.6, 0.7, z - 1.6 + i * 1.4, 0.8, 1.1, 0.8, [0.86, 0.72, 0.4], {
+      tile: T.THATCH, yaw: 0.2,
+    });
+  }
+  p("Orchard Fence", x, 0.5, z - 3.4, 14, 1.0, 0.16, [0.44, 0.34, 0.21], {
+    tile: T.WOOD, repeat: 8,
+  });
+}
+
+/** Mine head: timber portal, spoil heap, ore carts and a smelter. */
+function mineHead(p: Placer, house: House, x: number, z: number, yaw: number): void {
+  p("Mine Spoil", x, 0.9, z, 7.0, 1.8, 5.0, [0.56, 0.52, 0.46], { tile: T.RUBBLE, repeat: 5, yaw });
+  p("Mine Portal", x, 2.0, z - 1.2, 4.0, 4.0, 1.2, [0.16, 0.14, 0.13], { emissive: 0, yaw });
+  for (const sx of [-1, 1]) {
+    p("Mine Frame", x + sx * 1.9, 2.2, z - 0.7, 0.4, 4.4, 0.4, [0.48, 0.34, 0.22], {
+      tile: T.OAK, yaw,
+    });
+  }
+  p("Mine Lintel", x, 4.3, z - 0.7, 4.4, 0.5, 0.5, [0.48, 0.34, 0.22], { tile: T.OAK, yaw });
+  p("Mine Cart", x + 3.0, 0.9, z + 1.4, 1.4, 0.9, 1.8, [0.42, 0.34, 0.26], { tile: T.WOOD, yaw });
+  p("Mine Cart Ore", x + 3.0, 1.4, z + 1.4, 1.1, 0.5, 1.4, [0.42, 0.4, 0.38], { tile: T.IRON, yaw });
+  p("Smelter", x - 3.6, 1.6, z + 1.8, 2.6, 3.2, 2.6, mul(house.stoneTint, 0.92), {
+    tile: house.stone, repeat: 2, solid: true, yaw,
+  });
+  p("Smelter Glow", x - 3.6, 1.0, z + 3.15, 1.0, 0.8, 0.12, [1, 0.56, 0.2], { emissive: 0.9, yaw });
+}
+
+/** Nomad camp: hide tents, picket line, fire and a totem of the house. */
+function nomadCamp(p: Placer, house: House, x: number, z: number, random: () => number): void {
+  for (let i = 0; i < 3; i++) {
+    const a = (i / 3) * Math.PI * 2;
+    const tx = x + Math.sin(a) * 5.4;
+    const tz = z + Math.cos(a) * 5.4;
+    for (const side of [-1, 1]) {
+      p("Hide Tent", tx, 1.1, tz + side * 1.0, 3.6, 2.2, 2.4, [0.82, 0.72, 0.58], {
+        tile: T.CLOTH, repeat: 3, yaw: -a, pitch: side * 0.5, solid: side === -1,
+      });
+    }
+    p("Tent Band", tx, 1.4, tz, 3.0, 0.9, 0.1, house.banner, { tile: house.heraldry, yaw: -a });
+  }
+  p("Camp Fire Ring", x, 0.16, z, 1.8, 0.24, 1.8, [0.9, 0.88, 0.82], { tile: T.RUBBLE, repeat: 2 });
+  p("Camp Fire", x, 0.7, z, 1.2, 1.0, 1.2, [1, 0.58, 0.2], { emissive: 0.92 });
+  p("Totem Post", x + 6.5, 2.6, z, 0.5, 5.2, 0.5, [0.48, 0.34, 0.22], { tile: T.OAK });
+  p("Totem Crest", x + 6.5, 4.6, z + 0.3, 1.4, 1.4, 0.2, house.banner, {
+    tile: house.heraldry, emissive: 0.06,
+  });
+  for (let i = 0; i < 3; i++) {
+    p("Hitching Post", x - 5.5, 0.6, z - 1.6 + i * 1.6, 0.16, 1.2, 0.16, [0.42, 0.3, 0.2], {
+      tile: T.WOOD, yaw: random(),
+    });
+  }
+}
+
+/** A wooden pier with fish racks that reaches out from a river village. */
+function riverLanding(p: Placer, house: House, x: number, z: number): void {
+  p("Landing Pier", x, 0.8, z, 3.2, 0.22, 12, [0.58, 0.43, 0.28], { tile: T.WOOD, repeat: 6 });
+  for (let i = 0; i < 4; i++) {
+    for (const side of [-1, 1]) {
+      p("Landing Pile", x + side * 1.3, 0.4, z - 4.4 + i * 3.0, 0.3, 1.4, 0.3, [0.36, 0.27, 0.17], {
+        tile: T.OAK,
+      });
+    }
+  }
+  p("River Boat", x, 1.1, z + 7.4, 2.2, 1.4, 6.2, [0.44, 0.32, 0.2], { tile: T.WOOD, solid: true });
+  p("River Boat Deck", x, 1.9, z + 7.4, 1.9, 0.2, 5.4, [0.7, 0.56, 0.36], { tile: T.WOOD });
+  p("River Boat Pole", x, 3.2, z + 5.0, 0.12, 4.0, 0.12, [0.5, 0.36, 0.22], { tile: T.OAK });
+  p("Fishing Net", x - 2.2, 1.2, z + 2.0, 1.8, 1.4, 0.1, [0.84, 0.8, 0.66], { tile: T.CLOTH });
+  for (let i = 0; i < 3; i++) {
+    p("Net Float", x - 2.2, 0.5 + i * 0.45, z + 2.0, 0.4, 0.2, 0.4, house.banner, {
+      tile: house.heraldry,
+    });
+  }
+  p("Fish Barrel", x + 2.2, 0.55, z + 1.0, 0.8, 1.1, 0.8, [0.5, 0.36, 0.22], { tile: T.OAK });
+}
+
+/** A cliff face built from stacked tilted slabs, for highland and coast. */
+function cliffFace(p: Placer, x: number, z: number, scale: number, tint: Rgb, tile: number): void {
+  p("Cliff Base", x, 1.6 * scale, z, 8 * scale, 3.2 * scale, 5 * scale, tint, { tile, repeat: 4, solid: true });
+  p("Cliff Face", x + 1.2 * scale, 4.0 * scale, z - 0.8 * scale, 6 * scale, 3.6 * scale, 4 * scale, mul(tint, 1.05), {
+    tile, repeat: 4, pitch: 0.18,
+  });
+  p("Cliff Ledge", x + 2.4 * scale, 5.8 * scale, z - 1.4 * scale, 5 * scale, 0.7 * scale, 3 * scale, mul(tint, 1.1), { tile });
+  for (let i = 0; i < 4; i++) {
+    p("Cliff Rubble", x + (i - 1.5) * 2.2 * scale, 0.4 * scale, z + 2.2 * scale, 1.4 * scale, 0.8 * scale, 1.2 * scale, mul(tint, 0.92), {
+      tile, yaw: i * 0.7,
+    });
+  }
+}
+
+/**
+ * The district pass: every settlement gets the workplaces its archetype
+ * implies, laid out around the core instead of a copy of every other site.
+ */
+function settlementDistricts(
+  p: Placer, house: House, random: () => number,
+  site: Site, archetype: SettlementArchetype,
+): void {
+  switch (archetype) {
+    case "farming_village":
+      orchard(p, -24, 18, random);
+      granary(p, house, 22, 20, 0.1);
+      break;
+    case "forest_village":
+      p("Sawpit", -23, 0.15, 17, 7, 0.2, 5, [0.5, 0.38, 0.24], { tile: T.DIRT, repeat: 4 });
+      for (let i = 0; i < 6; i++) {
+        p("Sawn Timber", -23, 0.5 + Math.floor(i / 3) * 0.5, 17 + (i % 3) * 1.1, 3.6, 0.4, 0.4,
+          [0.56, 0.4, 0.24], { tile: T.WOOD, yaw: 0.05 });
+      }
+      p("Woodpile", 23, 1.1, 18, 4.0, 2.2, 2.4, [0.46, 0.34, 0.2], { tile: T.OAK, repeat: 3 });
+      break;
+    case "mountain_village":
+      mineHead(p, house, -26, 20, 0.1);
+      smithy(p, house, 24, 19, -0.3);
+      cliffFace(p, 28, -20, 1.0, mul(house.stoneTint, 0.92), house.stone);
+      break;
+    case "river_village":
+      riverLanding(p, house, 20, 18);
+      granary(p, house, -24, 19, 0.2);
+      break;
+    case "coastal_village":
+      orchard(p, -24, 18, random);
+      break;
+    case "desert_village":
+      nomadCamp(p, house, 23, 20, random);
+      break;
+    case "tribal_village":
+      nomadCamp(p, house, -24, 18, random);
+      break;
+    case "trade_town":
+      marketHall(p, house, 20, 20, random);
+      tavern(p, house, -22, 20, 0.2);
+      smithy(p, house, 23, -18, -0.2);
+      break;
+    case "port_town":
+      marketHall(p, house, -20, 20, random);
+      tavern(p, house, 22, 21, 0.1);
+      granary(p, house, 24, -19, 0);
+      break;
+    case "mining_town":
+      mineHead(p, house, -24, -20, 0.15);
+      smithy(p, house, 23, 20, -0.2);
+      break;
+    case "military_town":
+      barracks(p, house, -24, 21, 0.08);
+      smithy(p, house, 23, 20, -0.2);
+      break;
+    case "desert_town":
+      nomadCamp(p, house, -24, 21, random);
+      marketHall(p, house, 22, 20, random);
+      break;
+    case "capital":
+      marketHall(p, house, -24, 23, random);
+      tavern(p, house, 24, 23, 0.1);
+      smithy(p, house, 26, -22, -0.15);
+      barracks(p, house, -27, -22, 0.1);
+      break;
+    case "port_city":
+      marketHall(p, house, -24, 24, random);
+      tavern(p, house, 26, 24, 0.1);
+      granary(p, house, 28, -22, 0);
+      break;
+    case "tribal_city":
+      nomadCamp(p, house, -24, 24, random);
+      marketHall(p, house, 24, 24, random);
+      break;
+    case "desert_city":
+      marketHall(p, house, -24, 24, random);
+      nomadCamp(p, house, 25, 24, random);
+      break;
+    case "clan_city":
+      smithy(p, house, -24, 24, 0.1);
+      barracks(p, house, 25, 24, -0.2);
+      cliffFace(p, 28, -24, 1.2, mul(house.stoneTint, 0.94), house.stone);
+      break;
+    case "northern_fort":
+      smithy(p, house, 22, 22, -0.25);
+      break;
+    case "river_fort":
+      riverLanding(p, house, 22, 21);
+      break;
+    case "desert_fort":
+      nomadCamp(p, house, 22, 21, random);
+      break;
+    case "clan_fort":
+      smithy(p, house, -22, 20, 0.2);
+      cliffFace(p, 24, -20, 1.0, mul(house.stoneTint, 0.92), house.stone);
+      break;
+    case "tribal_fort":
+      nomadCamp(p, house, 22, 21, random);
+      break;
+    case "coastal_fort":
+      break;
+  }
+
+  // Wayside shrines belong to the settled world, not to a biome.
+  if (site.kind !== "castle") waysideShrine(p, house, -18, 14, 0.1);
+}
+
+/** Siege damage: broken merlons, a collapsed gate leaf and rubble in the bailey. */
+function siegeDamage(p: Placer, house: House): void {
+  // A siege tower and scaling ladders stand against the north wall.
+  p("Siege Tower Base", -6, 1.2, 18.5, 5.0, 1.2, 4.0, [0.44, 0.33, 0.21], {
+    tile: T.OAK, solid: true,
+  });
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      p("Siege Tower Post", -6 + sx * 2.1, 5.0, 18.5 + sz * 1.5, 0.4, 9.0, 0.4, [0.46, 0.34, 0.22], {
+        tile: T.OAK,
+      });
+    }
+  }
+  for (let i = 0; i < 4; i++) {
+    p("Siege Tower Deck", -6, 1.6 + i * 2.4, 18.5, 4.8, 0.24, 3.6, [0.5, 0.37, 0.23], {
+      tile: T.WOOD, repeat: 3,
+    });
+  }
+  p("Siege Tower Roof", -6, 10.4, 18.5, 5.4, 0.3, 4.2, [0.4, 0.35, 0.3], { tile: T.LEATHER });
+  p("Siege Tower Battering Ram", -6, 2.6, 20.4, 1.0, 0.8, 4.0, [0.34, 0.3, 0.26], {
+    tile: T.OAK, pitch: 0.05,
+  });
+  for (let i = 0; i < 4; i++) {
+    p("Scaling Ladder", 4 + i * 2.4, 4.2, 17.4, 1.2, 8.4, 0.24, [0.5, 0.38, 0.24], {
+      tile: T.OAK, pitch: 0.22, yaw: 0.05,
+    });
+  }
+  for (let i = 0; i < 10; i++) {
+    const a = (i / 10) * Math.PI * 2;
+    p("Fallen Merlon", Math.sin(a) * 12, 0.5, Math.cos(a) * 12, 1.2, 0.9, 0.8,
+      mul(house.stoneTint, 0.94), { tile: house.stone, yaw: a, pitch: 0.5 });
+  }
+  p("Collapsed Gate Leaf", 2.0, 0.8, 15.6, 1.4, 3.4, 0.3, [0.34, 0.24, 0.15], {
+    tile: T.OAK, pitch: 1.0, yaw: 0.4,
+  });
+  p("Breach Rubble", -8.0, 0.9, 16.2, 5.0, 1.6, 2.4, mul(house.stoneTint, 0.9), {
+    tile: T.RUBBLE, repeat: 4,
+  });
+  for (let i = 0; i < 5; i++) {
+    p("Burned Beam", -6 + i * 2.4, 0.6, 14.4, 2.2, 0.4, 0.4, [0.24, 0.18, 0.12], {
+      tile: T.OAK, yaw: 0.3 + i * 0.4,
+    });
+  }
+  for (let i = 0; i < 4; i++) {
+    p("Smoke", -6 + i * 2.0, 3.0 + i * 0.4, 15.0, 1.4, 3.0, 1.4, [0.26, 0.24, 0.22], {
+      emissive: 0.02, pitch: 0.1,
+    });
+  }
+}
+
+function buildCastle(p: Placer, house: House, damaged = false): void {
   const radius = 15;
   // curtain wall square
   const wallYaw = [0, Math.PI / 2];
@@ -1050,6 +1472,25 @@ function buildCastle(p: Placer, house: House): void {
     case "highland": keepHighland(p, house); break;
     default: keepNorthern(p, house); break;
   }
+
+  // Every castle has a courtyard hall, but only the besieged ones are broken.
+  p("Great Hall", -8.5, 2.4, -6.0, 7.0, 4.8, 5.0, mul(house.stoneTint, 1.0), {
+    tile: house.stone, repeat: 4, solid: true,
+  });
+  hipRoofAround(p, -8.5, -6.0, 0, 3.8, 2.8, 2.2, 4.8, house.roof, house.roofTint);
+  p("Great Hall Door", -8.5, 1.5, -3.4, 1.8, 2.8, 0.2, [0.3, 0.21, 0.14], { tile: T.OAK });
+  p("Great Hall Window", -8.5, 3.4, -3.42, 2.4, 1.4, 0.14, WARM_WINDOW, {
+    tile: T.CLOTH, emissive: 0.7,
+  });
+  p("Hall Standard", -5.2, 4.0, -3.0, 0.12, 8.0, 0.12, [0.3, 0.22, 0.15], { tile: T.OAK });
+  p("Hall Banner", -5.14, 5.4, -2.3, 0.05, 2.2, 1.8, house.banner, {
+    tile: house.heraldry, emissive: 0.06,
+  });
+  p("Castle Well House", -9, 2.2, 10.5, 2.6, 3.4, 2.6, mul(house.stoneTint, 0.98), {
+    tile: house.stone, repeat: 2, solid: true,
+  });
+  p("Well House Roof", -9, 4.1, 10.5, 3.2, 0.4, 3.2, house.roofTint, { tile: house.roof });
+  if (damaged) siegeDamage(p, house);
 }
 
 /** Curtain wall in the settlement frame, rotated to face outward along `yaw`. */

@@ -11,6 +11,7 @@
 import type { Instance } from "../engine/renderer";
 import { ATLAS_TILE as T } from "../engine/textures";
 import type { House, Rgb } from "./houses";
+import { roleOf, type RoleId } from "./roles";
 
 export type FigureSpec = {
   id: number;
@@ -30,6 +31,8 @@ export type FigureSpec = {
   flash: number;
   /** townsfolk carry no weapon and no shield */
   civilian: boolean;
+  /** trade or rank: changes clothes, hat, tools, weapon and mount */
+  role?: RoleId;
 };
 
 const SKIN: Rgb = [0.82, 0.68, 0.54];
@@ -48,6 +51,16 @@ type PartOptions = {
 
 export function emitFigure(out: Instance[], f: FigureSpec): void {
   const { x, z, yaw, house } = f;
+  const role = roleOf(f.role ?? (f.civilian ? "villager" : "infantry"));
+  const lift = role.mount ? 0.92 : 0;
+  // A bow bearer and a rider do not carry their house's signature arm.
+  const rigHouse: House = role.weapon === "bow"
+    ? { ...house, weapon: "bow", shield: "none" }
+    : role.weapon === "sword"
+      ? { ...house, weapon: "longsword" }
+      : role.weapon === "staff"
+        ? { ...house, weapon: "halberd" }
+        : house;
   const cos = Math.cos(yaw);
   const sin = Math.sin(yaw);
 
@@ -64,7 +77,7 @@ export function emitFigure(out: Instance[], f: FigureSpec): void {
   ) => {
     const p = world(lx, lz);
     out.push({
-      x: p.x, y: ly, z: p.z,
+      x: p.x, y: ly + lift, z: p.z,
       yaw: yaw + (options.yaw ?? 0),
       pitch: options.pitch ?? 0,
       sx, sy, sz,
@@ -88,7 +101,9 @@ export function emitFigure(out: Instance[], f: FigureSpec): void {
   const base = 0.06;
 
   if (f.civilian) {
-    // Townsfolk: a hooded tunic, an apron and a basket. No steel, no banner.
+    // Townsfolk: a trade tunic, an apron or a sash, a hat and a working hand.
+    // No steel, no banner, but no two trades look the same either.
+    const cloth = role.cloth;
     for (const side of [-1, 1]) {
       const legLift = stride * side * 0.3;
       part(side * 0.12, 0.32 + bob, legLift * 0.3, 0.14, 0.46, 0.15, [0.36, 0.3, 0.24], {
@@ -96,17 +111,63 @@ export function emitFigure(out: Instance[], f: FigureSpec): void {
       });
       part(side * 0.12, 0.07, 0.03, 0.15, 0.14, 0.26, BOOT, { tile: T.LEATHER });
     }
-    part(0, 1.0 + bob, 0, 0.46, 0.78, 0.3, house.cloth, { tile: T.CLOTH, repeat: 2, highlight: true });
-    part(0, 0.94 + bob, 0.16, 0.28, 0.5, 0.04, [0.86, 0.82, 0.72], { tile: T.CLOTH });
-    part(0, 1.42 + bob, 0.02, 0.3, 0.1, 0.3, house.banner, { tile: T.CLOTH });
-    part(0, 1.58 + bob, 0.01, 0.27, 0.28, 0.26, SKIN, {});
-    part(0, 1.7 + bob, -0.01, 0.3, 0.2, 0.3, [0.34, 0.3, 0.28], { tile: T.CLOTH });
-    part(0, 1.7 + bob, 0.14, 0.24, 0.08, 0.12, [0.3, 0.26, 0.24], { tile: T.CLOTH, pitch: 0.2 });
+    part(0, 1.0 + bob, 0, 0.46, 0.78, 0.3, cloth, { tile: T.CLOTH, repeat: 2, highlight: true });
+    // apron for the trades that work with their hands
+    if (role.id === "farmer" || role.id === "craftsman" || role.id === "blacksmith" || role.id === "worker") {
+      part(0, 0.94 + bob, 0.165, 0.3, 0.58, 0.04, role.accent, { tile: T.CLOTH });
+    } else {
+      part(0, 0.94 + bob, 0.16, 0.28, 0.5, 0.04, [0.86, 0.82, 0.72], { tile: T.CLOTH });
+    }
+    // belt or sash in the house's colours
+    part(0, 0.86 + bob, 0, 0.5, 0.1, 0.34, house.banner, { tile: T.CLOTH });
+    part(0, 1.42 + bob, 0.02, 0.3, 0.1, 0.3, role.accent, { tile: T.CLOTH });
+    const skin = role.id === "nomad" || role.id === "sailor" ? SKIN_DARK : SKIN;
+    part(0, 1.58 + bob, 0.01, 0.27, 0.28, 0.26, skin, {});
+    for (const side of [-1, 1]) {
+      part(side * 0.055, 1.61 + bob, 0.13, 0.04, 0.04, 0.02, EYE, { emissive: 0 });
+    }
+    // headwear reads at a distance and tells the trade apart
+    switch (role.hat) {
+      case "straw":
+        part(0, 1.76 + bob, 0, 0.5, 0.06, 0.5, [0.92, 0.82, 0.52], { tile: T.THATCH });
+        part(0, 1.83 + bob, 0, 0.28, 0.16, 0.28, [0.86, 0.74, 0.44], { tile: T.THATCH });
+        break;
+      case "cap":
+        part(0, 1.77 + bob, 0, 0.3, 0.16, 0.3, role.accent, { tile: T.CLOTH });
+        part(0, 1.72 + bob, 0.14, 0.28, 0.06, 0.12, role.accent, { tile: T.CLOTH, pitch: 0.15 });
+        break;
+      case "hood":
+        part(0, 1.72 + bob, -0.02, 0.32, 0.22, 0.3, [0.34, 0.3, 0.28], { tile: T.CLOTH });
+        part(0, 1.76 + bob, 0.14, 0.25, 0.08, 0.12, [0.3, 0.26, 0.24], { tile: T.CLOTH, pitch: 0.2 });
+        break;
+      case "wrap":
+        part(0, 1.72 + bob, 0, 0.31, 0.2, 0.3, role.accent, { tile: T.CLOTH, yaw: 0.2 });
+        part(0, 1.55 + bob, 0.05, 0.3, 0.14, 0.28, role.accent, { tile: T.CLOTH, pitch: 0.3 });
+        break;
+      case "crown":
+        part(0, 1.8 + bob, 0, 0.3, 0.12, 0.3, role.accent, { emissive: 0.3 });
+        break;
+      default:
+        part(0, 1.74 + bob, -0.01, 0.27, 0.12, 0.27, [0.3, 0.26, 0.22], { tile: T.CLOTH });
+        break;
+    }
     for (const side of [-1, 1]) {
       part(side * 0.26, 1.12 + bob, 0.02 + (side === 1 ? stride * 0.1 : 0), 0.12, 0.42, 0.14,
-        SKIN, { pitch: stride * side * 0.2 });
+        skin, { pitch: stride * side * 0.2 });
     }
-    part(0.34, 0.86 + bob, 0.14, 0.3, 0.24, 0.24, [0.62, 0.48, 0.3], { tile: T.WOOD });
+    // the working hand: a pitchfork, a smith's hammer, a staff or a basket
+    if (role.weapon === "tool") {
+      part(0.38, 1.2 + bob, 0.12, 0.08, 2.0, 0.08, [0.5, 0.36, 0.22], { tile: T.OAK, pitch: 0.05 });
+      part(0.38, 2.18 + bob, 0.14, 0.34, 0.12, 0.1, [0.5, 0.52, 0.56], { tile: T.IRON });
+      if (role.id === "blacksmith") part(0.38, 2.14 + bob, 0.16, 0.28, 0.24, 0.22, [0.34, 0.36, 0.4], { tile: T.IRON });
+    } else if (role.weapon === "staff") {
+      part(0.38, 1.3 + bob, 0.1, 0.08, 2.6, 0.08, [0.5, 0.38, 0.24], { tile: T.OAK, pitch: 0.04 });
+    } else {
+      part(0.34, 0.86 + bob, 0.14, 0.3, 0.24, 0.24, [0.62, 0.48, 0.3], { tile: T.WOOD });
+    }
+    if (role.id === "merchant" || role.id === "noble") {
+      part(0.36, 0.72 + bob, 0.18, 0.22, 0.26, 0.18, role.accent, { tile: T.LEATHER, emissive: 0.04 });
+    }
     if (f.hp < f.maxHp) {
       const ratio = Math.max(0, Math.min(1, f.hp / f.maxHp));
       part(0, 1.98 + bob, 0, 0.9, 0.1, 0.06, [0.12, 0.1, 0.09], {});
@@ -117,10 +178,16 @@ export function emitFigure(out: Instance[], f: FigureSpec): void {
     return;
   }
 
+  // A rider sits on a real horse: the beast is drawn at ground level and every
+  // part of the figure is lifted onto its back.
+  if (role.mount) emitHorse(out, f, house, stride, bob);
+
   // ------------------------------------------------------------- footing
-  part(0, base, 0, 0.92, 0.025, 0.92, f.selected ? [0.95, 0.78, 0.28] : house.cloth, {
-    emissive: f.selected ? 0.45 : 0.06,
-  });
+  if (!role.mount) {
+    part(0, base, 0, 0.92, 0.025, 0.92, f.selected ? [0.95, 0.78, 0.28] : house.cloth, {
+      emissive: f.selected ? 0.45 : 0.06,
+    });
+  }
 
   for (const side of [-1, 1]) {
     const legLift = stride * side * 0.34;
@@ -238,15 +305,15 @@ export function emitFigure(out: Instance[], f: FigureSpec): void {
   }
 
   // --------------------------------------------------------------- shield
-  if (house.shield !== "none" && house.weapon !== "bow") {
+  if (rigHouse.shield !== "none" && rigHouse.weapon !== "bow") {
     const sx = -0.36;
     const sy = 1.05 + bob;
     const sz = 0.14;
-    if (house.shield === "kite") {
+    if (rigHouse.shield === "kite") {
       part(sx, sy, sz, 0.4, 0.62, 0.07, house.banner, { tile: house.heraldry, yaw: -0.18 });
       part(sx, sy - 0.36, sz, 0.16, 0.2, 0.06, house.banner, { tile: house.heraldry, yaw: -0.18 });
       part(sx, sy + 0.32, sz - 0.01, 0.42, 0.06, 0.08, [0.7, 0.74, 0.8], { tile: T.STEEL, yaw: -0.18 });
-    } else if (house.shield === "heater") {
+    } else if (rigHouse.shield === "heater") {
       part(sx, sy, sz, 0.4, 0.46, 0.07, house.banner, { tile: house.heraldry, yaw: -0.18 });
       part(sx, sy + 0.25, sz, 0.42, 0.06, 0.08, [0.78, 0.72, 0.5], { tile: T.BRONZE, yaw: -0.18 });
     } else {
@@ -256,14 +323,93 @@ export function emitFigure(out: Instance[], f: FigureSpec): void {
     }
   }
 
+  // --------------------------------------------------- rank and trade marks
+  if (role.hat === "plume") {
+    part(0, headY + 0.36, 0, 0.08, 0.2, 0.08, role.accent, { emissive: 0.2 });
+    part(0, headY + 0.52, -0.04, 0.12, 0.28, 0.2, house.banner, { emissive: 0.08, pitch: 0.2 });
+  }
+  if (role.id === "commander" || role.id === "king" || role.id === "queen") {
+    part(0, 1.18 + bob, 0.2, 0.32, 0.5, 0.05, role.accent, { tile: T.GOLD, emissive: 0.12 });
+    part(0, 1.7 + bob, -0.02, 0.34, 0.08, 0.34, role.accent, { emissive: 0.16 });
+  }
+
   // --------------------------------------------------------------- weapon
-  emitWeapon(out, f, house, bob, swingEase);
+  emitWeapon(out, f, rigHouse, bob, swingEase, lift);
 
   // ------------------------------------------------------------ health bar
   if (f.hp < f.maxHp) {
     const ratio = Math.max(0, Math.min(1, f.hp / f.maxHp));
     part(0, 2.06 + bob, 0, 0.9, 0.1, 0.06, [0.12, 0.1, 0.09], { emissive: 0.02 });
     part(-0.45 + 0.45 * ratio, 2.06 + bob, 0.01, 0.9 * ratio, 0.1, 0.08, [0.72, 0.2, 0.16], { emissive: 0.25 });
+  }
+}
+
+/**
+ * A cavalry mount. Drawn at ground level under a lifted rider, with barding in
+ * the house's colours, so a horseman reads as horse and rider even at distance.
+ */
+function emitHorse(
+  out: Instance[],
+  f: FigureSpec,
+  house: House,
+  stride: number,
+  bob: number,
+): void {
+  const cos = Math.cos(f.yaw);
+  const sin = Math.sin(f.yaw);
+  const at = (lx: number, lz: number) => ({
+    x: f.x + lx * cos + lz * sin,
+    z: f.z - lx * sin + lz * cos,
+  });
+  const part = (
+    lx: number, ly: number, lz: number,
+    sx: number, sy: number, sz: number,
+    color: Rgb, tile = -1, pitch = 0,
+  ) => {
+    const p = at(lx, lz);
+    out.push({
+      x: p.x, y: ly, z: p.z,
+      yaw: f.yaw, pitch,
+      sx, sy, sz,
+      color, tile, repeat: 1, emissive: 0.02 + f.flash * 0.75,
+      selected: f.selected,
+    });
+  };
+
+  const coat: Rgb = f.faction === "enemy" ? [0.28, 0.22, 0.18] : [0.4, 0.29, 0.2];
+  const coatDark: Rgb = [coat[0] * 0.72, coat[1] * 0.72, coat[2] * 0.72];
+
+  // barrel, chest and rump
+  part(0, 1.22, 0, 0.95, 0.9, 2.2, coat, T.LEATHER);
+  part(0, 1.25, 0.95, 0.8, 0.95, 0.6, coat, T.LEATHER);
+  part(0, 1.3, -0.95, 0.9, 1.0, 0.7, coat, T.LEATHER);
+  // neck, head, ears, mane
+  part(0, 1.7, 1.25, 0.6, 1.1, 0.6, coat, T.LEATHER, 0.4);
+  part(0, 2.2, 1.62, 0.5, 0.55, 0.9, coat, T.LEATHER, 0.1);
+  part(0, 1.95, 1.32, 0.2, 0.5, 0.3, coatDark, T.FUR, 0.35);
+  for (const side of [-1, 1]) {
+    part(side * 0.16, 2.5, 1.62, 0.1, 0.16, 0.1, coatDark, T.FUR);
+    part(side * 0.3, 1.62, 1.22, 0.12, 0.5, 0.3, coatDark, T.FUR, 0.4);
+  }
+  // four legs in a walking beat
+  for (const side of [-1, 1]) {
+    for (const [lz, phase] of [[0.75, 1], [-0.8, -1]] as Array<[number, number]>) {
+      const swing = stride * phase * side * 0.24;
+      part(side * 0.34, 0.62 + Math.abs(swing) * 0.04, lz + swing * 0.3, 0.2, 1.25, 0.24, coat, T.LEATHER, swing);
+      part(side * 0.34, 0.08, lz + 0.08 + swing * 0.3, 0.24, 0.18, 0.3, [0.2, 0.18, 0.16], T.LEATHER);
+    }
+  }
+  // tail
+  part(0, 1.7, -1.42, 0.16, 0.9, 0.16, coatDark, T.FUR, -0.3);
+  // saddle and caparison in the owner's arms
+  part(0, 1.75, 0.05, 1.05, 0.18, 1.0, house.banner, T.LEATHER);
+  for (const side of [-1, 1]) {
+    part(side * 0.52, 1.36 + bob * 0.1, -0.1, 0.06, 0.72, 1.2, house.banner, T.CLOTH);
+  }
+  part(0, 1.66, 1.08, 0.8, 0.1, 0.5, house.banner, T.CLOTH);
+  // reins from the hand to the bridle
+  for (const side of [-1, 1]) {
+    part(side * 0.16, 2.0, 1.05, 0.05, 0.05, 0.9, [0.6, 0.46, 0.3], T.LEATHER, 0.5);
   }
 }
 
@@ -277,10 +423,11 @@ function emitWeapon(
   house: House,
   bob: number,
   swingEase: number,
+  lift = 0,
 ): void {
   const sweep = (swingEase - 0.35) * 1.5;
   const tilt = 1.75 - swingEase * 2.05;
-  const handY = 1.02 + bob;
+  const handY = 1.02 + bob + lift;
   const hand = { x: f.x + 0.4 * Math.cos(f.yaw) + 0.1 * Math.sin(f.yaw), z: f.z - 0.4 * Math.sin(f.yaw) + 0.1 * Math.cos(f.yaw) };
   const dirYaw = f.yaw + sweep;
   const ax = Math.sin(dirYaw);

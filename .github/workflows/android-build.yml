@@ -306,7 +306,7 @@ jobs:
             echo "| sha256 | \`${{ steps.package.outputs.sha256 }}\` |"
             echo "| Artifact | **${{ steps.package.outputs.artifact }}** — APK + web build, 90 days |"
             echo "| Web build | \`playable/web/medieval-sandbox.html\` (inlined) |"
-            echo "| Tests | type check + 27 unit tests (campaign, combat, save/load, ECS) |"
+            echo "| Tests | type check + 42 tests (campaign, biomes, roles, combat, saves, ECS) |"
             echo "| Signing | $(sed -n '1p' release/signing-fingerprint.txt 2>/dev/null || echo 'see signing-fingerprint.txt') |"
             echo "| Commit | \`${{ github.sha }}\` on \`${{ github.ref_name }}\` |"
             echo ""

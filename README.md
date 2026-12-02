@@ -46,8 +46,10 @@ Download it from **Actions → Medieval Sandbox Production → the run → Artif
 `playable/web/` over a local static server.
 
 Package sizes are reported honestly in `SIZE-REPORT.txt`. The download is roughly 35 MB of
-real content (code, procedurally painted texture atlases, recorded music and effects); it is
-not padded toward the 500 MB aspiration, and nothing fake is shipped to inflate it.
+real content (code, procedurally painted texture atlases, recorded music and effects). It is
+not padded toward the 500 MB aspiration: high-resolution duplicates, empty files and fake
+audio are not shipped to inflate the number. Real quality is added as authored geometry,
+biomes, characters and rendering, not as file weight.
 
 - [Release notes](RELEASE_NOTES.md) — what is in the build, install steps, requirements, credits.
 - Build workflow: [.github/workflows/android-build.yml](.github/workflows/android-build.yml).
@@ -61,10 +63,28 @@ cd android && ./gradlew assembleRelease   # needs an Android SDK + release keyst
 
 ## The sandbox you actually play
 
-The basin is a 332 × 332 unit open world with 33 settlements of four kinds (village, town,
+The basin is a 332 × 332 unit open world with 35 settlements of four kinds (village, town,
 city, castle), each owned by one of six houses with its own stone, roof, heraldry, weapon and
 armour style. There is no campaign to follow and no mission list: the Free Company starts
 with two holdings, a warband, a satchel and a war it can start whenever it likes.
+
+- **Eight biomes** (`src/game/biomes.ts`): the cold Northern Reach, the Deepwood, the River
+  Vale, open plains, the Eastern Steppe, the Western Highlands, the Southern Sands and the
+  Silver Coast. Each owns its ground material and tint, tree species (pine, birch, oak,
+  olive, palm, acacia, deadwood, cactus, scrub), rock colour, prop set and ambient bed.
+- **Settlement archetypes**: 23 variants derived from the biome and the site — farming,
+  forest, mountain, river, coastal, desert and tribal villages; trade, port, mining, military
+  and desert towns; capitals, port, tribal, desert and clan cities; and six fortress
+  traditions — each adding its own districts (smithy, tavern, granary, barracks, market hall,
+  mine head, orchard, nomad camp, river landing, cliffs).
+- **Characters with trades and ranks** (`src/game/roles.ts`): farmers, merchants, craftsmen,
+  blacksmiths, labourers, sailors, nomads, prisoners and nobles; guards, infantry, archers,
+  cavalry on real horses, officers, commanders, rulers, bandits, mercenaries and caravan
+  hands — 22 roles with distinct clothes, hats, tools, weapons and silhouettes.
+- **Sieges, camps and the sea**: besieged castles get a siege tower, scaling ladders, a
+  collapsed gate, breached walls, rubble and smoke; castles also keep a field camp with
+  pavilions, horses, wagons and a trebuchet. The Silver Coast carries fishing boats,
+  merchantmen and war galleys under house sails, sea stacks and a lighthouse.
 
 - **Campaign layer** (`src/game/kingdom.ts`): treasuries, food, timber, stone and iron; taxes;
   recruitment of six troop types; buildings; diplomacy (gifts, peace, alliance, war); sieges
@@ -91,12 +111,12 @@ warehouses, fish racks and ships (floating at coastal ports, hauled out for repa
 and a military camp with pavilions, horses, wagons and a trebuchet outside every castle.
 
 ```bash
-npm test        # 29 unit tests: campaign AI, economy, sieges, combat, saves, ECS
+npm test        # 42 tests: campaign AI, biomes, architecture, roles, combat, saves, ECS
 ```
 
 ## Forge Engine (own engine, new)
 
-The active path is now **Forge Engine**, our own WebGL2 + TypeScript engine and editor, running the medieval world without Unity or Godot. It boots with zero binary assets, draws the whole scene in one instanced draw call, and includes a scene format, hierarchy/inspector editor, and an asset-pack registry with sizes and licences.
+The active path is now **Forge Engine**, our own WebGL2 + TypeScript engine and editor, running the medieval world without Unity or Godot. It boots with zero binary art, draws the scene in a shadow pass, a sky pass and one instanced world pass, and includes a scene format, hierarchy/inspector editor, and an asset-pack registry with sizes and licences.
 
 ```bash
 npm install
@@ -110,7 +130,11 @@ Read [docs/ENGINE.md](docs/ENGINE.md) for the architecture, the size budget, and
 
 [**docs/DESIGN.md**](docs/DESIGN.md) is the art and design bible: five powers and a free company, each with its own masonry, roof, coat of arms, armour, helmet, shield and signature weapon; five distinct castle silhouettes with gatehouses and portcullises; twenty-instance character rigs; and thirty-five materials painted into a single 1024² atlas at boot. It includes the concept plates and in-engine captures.
 
-Everything is authored in code and drawn in **one instanced draw call** — around 6,500 instances, 0.59 MiB of instance data, no binary art committed.
+Everything is authored in code. Rendering uses three passes — a sun shadow map, a sky
+gradient and one instanced world draw — for roughly 32,000 rendered pieces from 22,000
+authored entities, with static scenery chunk-culled around the camera. The world shader adds
+per-pixel relief from the albedo gradient, metal specular, a 3×3 PCF shadow compare, filmic
+tone mapping and a vignette. No binary art is committed.
 
 ## Current prototype foundation
 

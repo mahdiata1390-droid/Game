@@ -11,6 +11,13 @@ import { buildSettlement as buildSettlementGeometry } from "./architecture";
 import type { SfxId } from "../engine/audio";
 import { emitFigure } from "./figures";
 import { CHAMPIONS, houseOf, unitTitle, WEAPON_PROFILE, type HouseId } from "./houses";
+import {
+  archetypeOf, biomeAt, biomeOf,
+  type Biome, type PropKind, type TreeKind,
+} from "./biomes";
+import {
+  civilianRole, garrisonRole, patrolRole, type RoleId,
+} from "./roles";
 import { ITEMS, rollLoot, type ItemId } from "./items";
 import { COAST_X, MAP_HALF, SITES, type Site } from "./geography";
 import { Kingdom } from "./kingdom";
@@ -46,6 +53,8 @@ export type Character = {
   respawn: number;
   /** townsfolk: they wander, they never fight */
   civilian?: boolean;
+  /** trade or rank, which decides the figure's clothes, tools and mount */
+  role?: RoleId;
 };
 
 export type Unit = {
@@ -58,15 +67,29 @@ export type Unit = {
 export type Meta = { name: string; group: string };
 
 /** Bump whenever the generated world changes, so old saves are refused. */
-const WORLD_BUILD = "forge-world-2";
+const WORLD_BUILD = "forge-world-3";
 
 const SETTLEMENTS = SITES;
 
 type SettlementDef = Site;
 
-// The company camps on the Kingsroad, in the open fields south of Kingsbridge
-// where the city walls cannot crowd the camera at spawn.
-const SPAWN: Vec3 = { x: 2, y: 0, z: 58 };
+// The company camps on the open field south of its camp, with the tents behind
+// the camera instead of between it and the player.
+const SPAWN: Vec3 = { x: -8, y: 0, z: 58 };
+
+/** R,G,B multiply, used to tint one authored colour into a biome's palette. */
+function shade(color: [number, number, number], tint: [number, number, number]): [number, number, number] {
+  return [color[0] * tint[0], color[1] * tint[1], color[2] * tint[2]];
+}
+
+/** Keep wild trees and rocks off the four authored roads. */
+function onRoad(x: number, z: number): boolean {
+  if (Math.abs(z + 40) < 5.5 && Math.abs(x) < 80) return true;
+  if (Math.abs(x) < 6 && z > -18 && z < 80) return true;
+  if (Math.abs(x + 84) < 6 + Math.abs(z - 66) * 0.22 && z > 18 && z < 115) return true;
+  if (Math.abs(x - 96) < 5 && z > 5 && z < 160) return true;
+  return false;
+}
 
 function rng(seed: number): () => number {
   let a = seed >>> 0;
@@ -89,6 +112,12 @@ export class MedievalWorld {
   inventory: Record<ItemId, number> = { bread: 2, potion: 1, iron: 0, cloth: 0, relic: 0 };
   /** entities removed by combat, so a save keeps them dead */
   readonly fallen = new Set<Entity>();
+  /**
+   * Counts of authored ecology, keyed `tree:pine`, `prop:ruin`, `ground:desert`.
+   * The world authors trees and ground without Meta entries to keep the editor
+   * hierarchy readable; this census is how tooling and tests can still see it.
+   */
+  readonly ecology: Record<string, number> = {};
   aliveAllies = 0;
   aliveEnemies = 0;
   log = "Click or press Space to strike.";
@@ -112,6 +141,14 @@ export class MedievalWorld {
   private siteOwners = new Map<string, HouseId>();
   /** previous positions, so figures know whether they are walking */
   private lastPositions = new Map<Entity, { x: number; z: number }>();
+  /**
+   * Static scenery, bucketed by a 20-unit grid. Drawing used to walk every
+   * entity in the basin each frame; now it only walks the chunks inside the fog
+   * radius, which is what keeps forty thousand authored pieces affordable.
+   */
+  private staticChunks = new Map<string, Entity[]>();
+  private flameId: Entity = 0;
+  private static readonly CHUNK = 20;
 
   constructor(build = true) {
     if (build) this.build();
@@ -256,6 +293,7 @@ export class MedievalWorld {
     hp: number,
     houseId = "free_company",
     civilian = false,
+    role: RoleId = civilian ? "villager" : "infantry",
   ): Entity {
     const house = houseOf(houseId);
     const profile = WEAPON_PROFILE[house.weapon];
@@ -271,7 +309,7 @@ export class MedievalWorld {
         name, faction, house: house.id, hp, maxHp: hp,
         speed: civilian ? 1.6 : walk * profile.speed,
         damage: civilian ? 0 : Math.round(base * profile.damage),
-        cooldown: 0, respawn: 0,
+        cooldown: 0, respawn: 0, role,
         ...(civilian ? { civilian: true } : {}),
       },
       Unit: { homeX: x, homeZ: z, wanderT: this.random() * 3, target: 0 },
@@ -311,19 +349,25 @@ export class MedievalWorld {
       tile: TILE.DIRT, repeat: 3, repeatY: 75, meta: false,
     });
 
+    this.buildBiomeGround();
     for (const s of SETTLEMENTS) this.buildSettlement(s);
-    this.buildForest();
-    this.buildRocks();
+    this.buildWilds();
+    this.buildLandmarks();
+    this.buildSea();
     this.buildCamp();
+    this.buildTravel();
     this.rebuildBodyGrid();
+    this.indexStatic();
 
     // Player and warband
-    this.player = this.addCharacter("You", "player", SPAWN.x, SPAWN.z, 100);
+    this.player = this.addCharacter("You", "player", SPAWN.x, SPAWN.z, 100, "free_company", false, "king");
+    const companyRoles: RoleId[] = ["officer", "infantry", "archer", "cavalry", "mercenary", "infantry"];
     for (let i = 0; i < 6; i++) {
       const angle = (i / 6) * Math.PI * 2;
       this.addCharacter(
         `Warband ${unitTitle("ally", i)}`, "ally",
         SPAWN.x + Math.cos(angle) * 3.4, SPAWN.z + Math.sin(angle) * 3.4, 60,
+        "free_company", false, companyRoles[i],
       );
     }
 
@@ -343,6 +387,7 @@ export class MedievalWorld {
         const id = this.addCharacter(
           `${squad} ${unitTitle("enemy", i)}`, "enemy",
           px + (this.random() - 0.5) * 4, pz + (this.random() - 0.5) * 4, 45, houseId,
+          false, patrolRole(i),
         );
         this.world.require<Unit>(id, "Unit").homeX = px;
         this.world.require<Unit>(id, "Unit").homeZ = pz;
@@ -388,7 +433,7 @@ export class MedievalWorld {
     const garrison: Entity[] = [];
 
     // Garrison: soldiers of the owning house carrying its signature weapon.
-    const guards = s.kind === "castle" ? 5 : s.kind === "city" ? 4 : s.kind === "town" ? 2 : 1;
+    const guards = s.kind === "castle" ? 7 : s.kind === "city" ? 6 : s.kind === "town" ? 4 : 2;
     for (let i = 0; i < guards; i++) {
       const a = (i / guards) * Math.PI * 2 + 0.35;
       const radius = s.kind === "castle" ? 11.5 : s.kind === "city" ? 10.5 : 6.5;
@@ -396,69 +441,571 @@ export class MedievalWorld {
         `${s.name} ${unitTitle("ally", i)}`, "ally",
         s.x + Math.sin(a) * radius, s.z + Math.cos(a) * radius,
         s.kind === "castle" ? 85 : 65, s.owner,
+        false, garrisonRole(s.kind, i),
       ));
     }
 
-    // Every castle and city is held by a named commander.
+    // Every castle and city is held by a named commander; a capital seats its ruler.
     if (s.kind === "castle" || s.kind === "city") {
       const champion = `${CHAMPIONS[s.owner] ?? "Warden"} of ${s.name}`;
-      garrison.push(this.addCharacter(champion, "ally", s.x + 2.2, s.z + 2.6, 150, s.owner));
+      garrison.push(this.addCharacter(champion, "ally", s.x + 2.2, s.z + 2.6, 150, s.owner, false, "commander"));
+    }
+    if (s.kind === "city") {
+      const style = house.style;
+      const rulerRole: RoleId = style === "desert" ? "queen" : style === "steppe" ? "tribal_leader" : "king";
+      const seat = `${["The Seat of", "The Court of", "The Hall of"][s.population % 3]} ${s.name}`;
+      garrison.push(this.addCharacter(seat, "ally", s.x - 3.4, s.z + 2.2, 240, s.owner, false, rulerRole));
     }
 
-    // Civilians: the reason a town looks inhabited rather than garrisoned.
-    const residents = Math.min(6, Math.max(2, Math.round(s.population / 260)));
+    // Civilians: the reason a town looks inhabited rather than garrisoned, and
+    // the reason it looks like it does a particular job.
+    const archetype = archetypeOf(s);
+    const residents = Math.min(12, Math.max(4, Math.round(s.population / 150)));
     for (let i = 0; i < residents; i++) {
       const a = this.random() * Math.PI * 2;
-      const radius = s.kind === "village" ? 3.4 : 5.6;
+      const radius = s.kind === "village" ? 3.4 + this.random() * 5 : 5.6 + this.random() * 7;
+      const role = civilianRole(archetype, i);
       garrison.push(this.addCharacter(
-        `${s.name} Resident ${i + 1}`, "ally",
+        `${s.name} ${this.roleName(role)} ${i + 1}`, "ally",
         s.x + Math.sin(a) * radius, s.z + Math.cos(a) * radius,
-        40, s.owner, true,
+        40, s.owner, true, role,
       ));
     }
     this.siteGarrisons.set(s.id, garrison);
   }
 
-  private buildForest(): void {
-    const group = "Wilds";
-    for (let i = 0; i < 560; i++) {
-      const x = (this.random() - 0.5) * 336;
-      const z = (this.random() - 0.5) * 336;
-      if (x > COAST_X - 14) continue;
-      if (Math.hypot(x - SPAWN.x, z - SPAWN.z) < 15) continue;
-      if (SETTLEMENTS.some((s) => Math.hypot(x - s.x, z - s.z) < 17)) continue;
-      const h = 3 + this.random() * 3.4;
-      const yaw = this.random() * Math.PI;
-      const spread = 3.4 + this.random() * 1.7;
-      this.add("Pine Trunk", group, x, h * 0.5 + 0.6, z, 0.55, h, 0.55, [0.66, 0.54, 0.4], {
-        tile: TILE.OAK, repeat: 1, yaw, meta: false,
-      });
-      // three stacked tiers give a fir silhouette instead of a flat slab
-      const tiers = [
-        { y: h + 1.1, s: spread, th: 2.5, c: [0.46, 0.64, 0.44] as [number, number, number] },
-        { y: h + 2.4, s: spread * 0.78, th: 2.1, c: [0.55, 0.76, 0.5] as [number, number, number] },
-        { y: h + 3.6, s: spread * 0.54, th: 1.8, c: [0.66, 0.88, 0.6] as [number, number, number] },
-      ];
-      tiers.forEach((tier, tierIndex) => {
-        this.add(`Pine Canopy ${tierIndex + 1}`, group, x, tier.y, z, tier.s, tier.th, tier.s, tier.c, {
-          tile: TILE.GRASS, repeat: 3, yaw, meta: false,
-        });
-      });
+  private note(kind: string): void {
+    this.ecology[kind] = (this.ecology[kind] ?? 0) + 1;
+  }
+
+  private roleName(role: RoleId): string {
+    return role.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+
+  // ------------------------------------------------------- biome ground
+
+  /**
+   * A patchwork of biome cells over the base terrain. Each cell takes the
+   * ground material, tint and a little jitter of the biome under its centre,
+   * which breaks the square edges without needing a heightfield.
+   */
+  private buildBiomeGround(): void {
+    const cell = 20;
+    const steps = Math.ceil((MAP_HALF * 2) / cell);
+    for (let ix = 0; ix < steps; ix++) {
+      for (let iz = 0; iz < steps; iz++) {
+        const x = -MAP_HALF + cell / 2 + ix * cell;
+        const z = -MAP_HALF + cell / 2 + iz * cell;
+        if (x > COAST_X - 6) continue;
+        const biome = biomeOf(biomeAt(x, z));
+        this.note(`ground:${biome.id}`);
+        const jitter = 0.92 + this.random() * 0.16;
+        this.add(
+          `Ground · ${biome.name}`, "Terrain",
+          x + (this.random() - 0.5) * 2, -0.07, z + (this.random() - 0.5) * 2,
+          cell + 1.2, 0.04, cell + 1.2,
+          [biome.groundTint[0] * jitter, biome.groundTint[1] * jitter, biome.groundTint[2] * jitter],
+          { tile: biome.groundTile, repeat: cell / 2.6 },
+        );
+      }
     }
   }
 
-  private buildRocks(): void {
-    for (let i = 0; i < 150; i++) {
-      const x = (this.random() - 0.5) * 330;
-      const z = (this.random() - 0.5) * 330;
-      if (x > COAST_X - 4) continue;
-      const s = 1 + this.random() * 2.4;
-      const yaw = this.random() * Math.PI;
-      this.add("Boulder", "Wilds", x, s * 0.4, z, s, s * 0.82, s * 1.1, [0.88, 0.9, 0.94], {
-        tile: TILE.RUBBLE, repeat: 1, yaw, meta: false,
+  // ---------------------------------------------------- wilds and props
+
+  private buildWilds(): void {
+    const samples = 5200;
+    for (let i = 0; i < samples; i++) {
+      const x = (this.random() - 0.5) * 332;
+      const z = (this.random() - 0.5) * 332;
+      if (x > COAST_X - 5) continue;
+      if (Math.hypot(x - SPAWN.x, z - SPAWN.z) < 12) continue;
+      if (onRoad(x, z)) continue;
+      if (SETTLEMENTS.some((s) => Math.hypot(x - s.x, z - s.z) < 15)) continue;
+      const biome = biomeOf(biomeAt(x, z));
+      const roll = this.random();
+      const treeEdge = biome.treeChance;
+      const rockEdge = treeEdge + biome.rockChance;
+      const propEdge = rockEdge + biome.propChance;
+      if (roll < treeEdge) {
+        const kind = biome.trees[Math.floor(this.random() * biome.trees.length)];
+        this.addTree(kind, x, z, biome);
+      } else if (roll < rockEdge) {
+        this.addRock(x, z, biome);
+      } else if (roll < propEdge) {
+        const kind = biome.props[Math.floor(this.random() * biome.props.length)];
+        this.addProp(kind, x, z, biome);
+      }
+    }
+  }
+
+  private addTree(kind: TreeKind, x: number, z: number, biome: Biome): void {
+    this.note(`tree:${kind}`);
+    const yaw = this.random() * Math.PI;
+    const bark = biome.bark;
+    const leaf = biome.foliage;
+    const wood: [number, number, number] = shade([0.55, 0.42, 0.3], bark);
+    const group = "Wilds";
+    const trunk = (h: number, w = 0.5, tilt = 0): void => {
+      this.add("Tree Trunk", group, x, h * 0.5 + 0.4, z, w, h, w, wood, {
+        tile: TILE.OAK, yaw, pitch: tilt, meta: false,
       });
-      this.add("Boulder Cap", "Wilds", x + 0.2, s * 0.78, z - 0.18, s * 0.62, s * 0.42, s * 0.7,
-        [0.98, 1.0, 1.02], { tile: TILE.RUBBLE, repeat: 1, yaw: yaw + 0.7, pitch: 0.2, meta: false });
+    };
+    const crown = (
+      name: string, y: number, sx: number, sy: number,
+      color: [number, number, number], tile: number = TILE.GRASS,
+    ): void => {
+      this.add(name, group, x, y, z, sx, sy, sx, color, {
+        tile, repeat: 2, yaw, meta: false,
+      });
+    };
+
+    switch (kind) {
+      case "pine": {
+        const h = 3.2 + this.random() * 3.6;
+        trunk(h);
+        crown("Pine Canopy", h + 1.0, 3.2, 2.4, shade([0.42, 0.62, 0.42], leaf));
+        crown("Pine Canopy", h + 2.3, 2.4, 2.0, shade([0.52, 0.76, 0.5], leaf));
+        crown("Pine Canopy", h + 3.5, 1.6, 1.8, shade([0.64, 0.9, 0.6], leaf));
+        break;
+      }
+      case "birch": {
+        const h = 3.0 + this.random() * 2.4;
+        this.add("Birch Trunk", group, x, h * 0.5 + 0.4, z, 0.34, h, 0.34, [0.92, 0.9, 0.84], {
+          tile: TILE.OAK, yaw, meta: false,
+        });
+        crown("Birch Canopy", h + 0.8, 3.0, 2.6, shade([0.78, 0.96, 0.58], leaf));
+        crown("Birch Crown", h + 2.5, 1.9, 1.8, shade([0.9, 1.05, 0.7], leaf));
+        break;
+      }
+      case "oak": {
+        const h = 2.4 + this.random() * 2.0;
+        trunk(h, 0.7);
+        crown("Oak Canopy", h + 1.0, 4.6, 2.2, shade([0.5, 0.72, 0.4], leaf));
+        crown("Oak Canopy", h + 2.1, 3.6, 1.8, shade([0.6, 0.84, 0.48], leaf));
+        crown("Oak Canopy", h + 3.0, 2.2, 1.4, shade([0.7, 0.94, 0.56], leaf));
+        break;
+      }
+      case "olive": {
+        const h = 1.8 + this.random() * 1.4;
+        trunk(h, 0.55, 0.18);
+        crown("Olive Canopy", h + 0.8, 3.8, 1.8, shade([0.72, 0.84, 0.56], leaf));
+        crown("Olive Crown", h + 1.9, 2.6, 1.2, shade([0.84, 0.94, 0.66], leaf));
+        break;
+      }
+      case "palm": {
+        const h = 4.2 + this.random() * 2.6;
+        trunk(h, 0.4);
+        crown("Palm Crown", h + 0.7, 1.4, 0.7, shade([0.6, 0.78, 0.4], leaf), TILE.THATCH);
+        for (let i = 0; i < 6; i++) {
+          const a = (i / 6) * Math.PI * 2;
+          this.add("Palm Frond", group, x + Math.sin(a) * 1.9, h + 1.0, z + Math.cos(a) * 1.9,
+            0.55, 0.18, 3.6, shade([0.62, 0.84, 0.42], leaf), {
+              tile: TILE.GRASS, yaw: a, pitch: -0.28, meta: false,
+            });
+        }
+        break;
+      }
+      case "acacia": {
+        const h = 3.0 + this.random() * 2.0;
+        trunk(h, 0.55, 0.1);
+        crown("Acacia Canopy", h + 1.2, 5.4, 0.9, shade([0.62, 0.76, 0.42], leaf));
+        crown("Acacia Crown", h + 1.8, 3.4, 0.7, shade([0.72, 0.86, 0.5], leaf));
+        break;
+      }
+      case "dead": {
+        const h = 2.6 + this.random() * 2.4;
+        this.add("Dead Trunk", group, x, h * 0.5 + 0.4, z, 0.42, h, 0.42, shade([0.48, 0.4, 0.34], bark), {
+          tile: TILE.OAK, yaw, meta: false,
+        });
+        for (let i = 0; i < 3; i++) {
+          const a = yaw + i * 2.1;
+          this.add("Dead Branch", group, x + Math.sin(a) * 0.6, h * 0.72 + i * 0.4, z + Math.cos(a) * 0.6,
+            0.18, 1.8, 0.18, shade([0.44, 0.36, 0.3], bark), {
+              tile: TILE.OAK, yaw: a, pitch: 0.8, meta: false,
+            });
+        }
+        break;
+      }
+      case "cactus": {
+        this.add("Cactus", group, x, 1.4, z, 0.75, 2.8, 0.75, [0.4, 0.58, 0.32], {
+          tile: TILE.GRASS, yaw, meta: false,
+        });
+        for (const side of [-1, 1]) {
+          this.add("Cactus Arm", group, x + side * 0.8, 1.6 + side * 0.3, z, 0.45, 1.2, 0.45,
+            [0.46, 0.64, 0.36], { tile: TILE.GRASS, yaw, pitch: side * 0.4, meta: false });
+        }
+        break;
+      }
+      case "shrub": {
+        const s = 0.9 + this.random() * 1.2;
+        crown("Shrub", s * 0.5 + 0.2, s * 2.2, s * 0.9, shade([0.5, 0.66, 0.4], leaf));
+        crown("Shrub", s * 0.9, s * 1.4, s * 0.7, shade([0.6, 0.78, 0.48], leaf));
+        break;
+      }
+    }
+  }
+
+  private addRock(x: number, z: number, biome: Biome): void {
+    const scale = 0.9 + this.random() * 2.2;
+    const yaw = this.random() * Math.PI;
+    const tint = biome.rockTint;
+    if (this.random() < 0.22) {
+      // A cliff face, not a pebble: stacked tilted slabs on the highland edge.
+      for (let i = 0; i < 3; i++) {
+        this.add("Cliff", "Wilds", x + i * 0.7, 1.0 + i * 1.35, z - i * 0.4,
+          7.5 * scale, 2.6 * scale, 5.0 * scale, shade([0.9, 0.9, 0.9], tint), {
+            tile: biome.rockTile, repeat: 4, yaw, pitch: 0.14, meta: false,
+          });
+      }
+      return;
+    }
+    for (let i = 0; i < 2; i++) {
+      this.add("Boulder", "Wilds", x + i * 0.25, scale * (0.45 + i * 0.35), z - i * 0.2,
+        scale * (1 - i * 0.3), scale * 0.85, scale * 1.1, shade([0.94, 0.95, 0.96], tint), {
+          tile: biome.rockTile, repeat: 1, yaw: yaw + i * 0.7, meta: false,
+        });
+    }
+  }
+
+  private addProp(kind: PropKind, x: number, z: number, biome: Biome): void {
+    this.note(`prop:${kind}`);
+    const yaw = this.random() * Math.PI;
+    const stone = shade([0.94, 0.94, 0.92], biome.rockTint);
+    switch (kind) {
+      case "boulder":
+        this.addRock(x, z, biome);
+        break;
+      case "cliff":
+        for (let i = 0; i < 2; i++) {
+          this.add("Cliff", "Wilds", x + i * 0.9, 1.4 + i * 1.2, z, 6.5, 3.0, 4.4, stone, {
+            tile: biome.rockTile, repeat: 4, yaw, pitch: 0.1, meta: false,
+          });
+        }
+        break;
+      case "cairn":
+        for (let i = 0; i < 4; i++) {
+          const s = 1.1 - i * 0.2;
+          this.add("Cairn Stone", "Wilds", x, 0.3 + i * 0.34, z, s, 0.36, s, stone, {
+            tile: biome.rockTile, yaw: yaw + i, meta: false,
+          });
+        }
+        break;
+      case "standing_stone":
+        for (let i = 0; i < 3; i++) {
+          const a = (i / 3) * Math.PI * 2;
+          this.add("Standing Stone", "Wilds", x + Math.sin(a) * 2.6, 1.6, z + Math.cos(a) * 2.6,
+            0.9, 3.2, 0.6, stone, { tile: biome.rockTile, yaw: a, pitch: 0.03, meta: false });
+        }
+        break;
+      case "ruin": {
+        const tint = shade([0.86, 0.86, 0.84], biome.rockTint);
+        this.add("Ruin Wall", "Ruins", x, 0.9, z, 5.0, 1.8, 0.8, tint, {
+          tile: biome.rockTile, repeat: 3, yaw, meta: false,
+        });
+        this.add("Ruin Wall", "Ruins", x + Math.cos(yaw) * 3.4, 0.7, z - Math.sin(yaw) * 3.4,
+          3.0, 1.4, 0.8, tint, { tile: biome.rockTile, repeat: 2, yaw: yaw + 0.3, meta: false });
+        this.add("Ruin Column", "Ruins", x - 2.2, 1.6, z + 1.6, 0.8, 3.2, 0.8, tint, {
+          tile: biome.rockTile, meta: false,
+        });
+        this.add("Ruin Column", "Ruins", x + 2.0, 1.0, z + 1.2, 0.7, 2.0, 0.7, tint, {
+          tile: biome.rockTile, pitch: 0.12, yaw: 0.4, meta: false,
+        });
+        for (let i = 0; i < 4; i++) {
+          this.add("Ruin Rubble", "Ruins", x - 1.5 + i, 0.3, z + 0.8 + (i % 2) * 0.7,
+            1.0, 0.6, 0.9, tint, { tile: biome.rockTile, yaw: i, meta: false });
+        }
+        break;
+      }
+      case "shrine":
+        for (const sx of [-1, 1]) {
+          for (const sz of [-1, 1]) {
+            this.add("Shrine Post", "Ruins", x + sx * 0.9, 1.0, z + sz * 0.9, 0.2, 2.0, 0.2,
+              [0.46, 0.34, 0.22], { tile: TILE.OAK, yaw, meta: false });
+          }
+        }
+        this.add("Shrine Canopy", "Ruins", x, 2.15, z, 2.5, 0.22, 2.5, stone, {
+          tile: biome.rockTile, yaw, meta: false,
+        });
+        this.add("Shrine Light", "Ruins", x, 0.9, z, 0.4, 0.6, 0.4, [1, 0.78, 0.36], {
+          emissive: 0.75, meta: false,
+        });
+        break;
+      case "waystone":
+        this.add("Waystone", "Wilds", x, 1.0, z, 0.5, 2.0, 0.3, stone, {
+          tile: biome.rockTile, yaw, meta: false,
+        });
+        this.add("Waystone Mark", "Wilds", x, 1.7, z + 0.16, 0.3, 0.3, 0.06, [0.9, 0.74, 0.32], {
+          emissive: 0.25, yaw, meta: false,
+        });
+        break;
+      case "flowers":
+        for (let i = 0; i < 6; i++) {
+          const petal = [[0.94, 0.82, 0.42], [0.86, 0.46, 0.5], [0.6, 0.62, 0.9], [0.96, 0.94, 0.86]][i % 4] as [number, number, number];
+          this.add("Wildflower", "Wilds", x + (this.random() - 0.5) * 2.4, 0.22, z + (this.random() - 0.5) * 2.4,
+            0.18, 0.36, 0.18, petal, { emissive: 0.04, meta: false });
+        }
+        break;
+      case "grass":
+        for (let i = 0; i < 4; i++) {
+          this.add("Tall Grass", "Wilds", x + (i - 1.5) * 0.5, 0.4, z + (this.random() - 0.5),
+            0.16, 0.8, 0.16, shade([0.56, 0.7, 0.4], biome.foliage), {
+              tile: TILE.GRASS, pitch: 0.12, yaw: i * 0.8, meta: false,
+            });
+        }
+        break;
+      case "reeds":
+        for (let i = 0; i < 5; i++) {
+          this.add("Reed", "Wilds", x + (this.random() - 0.5) * 1.6, 0.7, z + (this.random() - 0.5) * 1.6,
+            0.1, 1.5, 0.1, [0.56, 0.62, 0.34], { tile: TILE.GRASS, yaw: i, meta: false });
+          this.add("Reed Head", "Wilds", x + (this.random() - 0.5) * 1.6, 1.45, z + (this.random() - 0.5) * 1.6,
+            0.16, 0.3, 0.16, [0.5, 0.42, 0.28], { tile: TILE.THATCH, meta: false });
+        }
+        break;
+      case "campfire":
+        for (let i = 0; i < 6; i++) {
+          const a = (i / 6) * Math.PI * 2;
+          this.add("Fire Stone", "Wilds", x + Math.sin(a) * 0.9, 0.18, z + Math.cos(a) * 0.9,
+            0.4, 0.3, 0.4, stone, { tile: biome.rockTile, yaw: a, meta: false });
+        }
+        this.add("Firewood", "Wilds", x, 0.22, z, 1.1, 0.22, 1.1, [0.5, 0.34, 0.2], {
+          tile: TILE.OAK, yaw, meta: false,
+        });
+        this.add("Fire", "Wilds", x, 0.7, z, 0.7, 0.9, 0.7, [1, 0.6, 0.2], { emissive: 0.9, meta: false });
+        break;
+      case "tent": {
+        const house = houseOf("free_company");
+        for (const side of [-1, 1]) {
+          this.add("Traveller Tent", "Wilds", x, 0.9, z + side * 0.8, 3.0, 1.8, 1.8, [0.86, 0.82, 0.7], {
+            tile: TILE.CLOTH, repeat: 2, yaw, pitch: side * 0.55, meta: false,
+          });
+        }
+        this.add("Tent Pennant", "Wilds", x, 2.1, z, 0.05, 0.7, 0.7, house.banner, {
+          tile: house.heraldry, meta: false,
+        });
+        break;
+      }
+      case "hay":
+        this.add("Haystack", "Wilds", x, 0.8, z, 1.8, 1.6, 1.8, [0.92, 0.84, 0.56], {
+          tile: TILE.THATCH, yaw, meta: false,
+        });
+        break;
+      case "cart":
+        this.add("Cart Bed", "Wilds", x, 0.8, z, 2.6, 0.22, 1.4, [0.48, 0.34, 0.21], {
+          tile: TILE.WOOD, yaw, meta: false,
+        });
+        for (const side of [-1, 1]) {
+          this.add("Cart Wheel", "Wilds", x + Math.cos(yaw) * side * 0.7, 0.5, z - Math.sin(yaw) * side * 0.7,
+            0.8, 0.8, 0.14, [0.34, 0.24, 0.16], { tile: TILE.OAK, yaw, meta: false });
+        }
+        break;
+      case "barrel":
+        this.add("Barrel", "Wilds", x, 0.6, z, 0.75, 1.1, 0.75, [0.5, 0.36, 0.22], {
+          tile: TILE.OAK, yaw, meta: false,
+        });
+        this.add("Barrel Hoop", "Wilds", x, 0.85, z, 0.82, 0.1, 0.82, [0.3, 0.28, 0.24], {
+          tile: TILE.IRON, yaw, meta: false,
+        });
+        break;
+      case "crate":
+        this.add("Crate", "Wilds", x, 0.5, z, 0.9, 0.9, 0.9, [0.56, 0.4, 0.25], {
+          tile: TILE.WOOD, yaw, meta: false,
+        });
+        break;
+    }
+  }
+
+  // ------------------------------------------------------ landmarks and sea
+
+  /** Authored landmarks: a stone circle, roadside waystones, a coast light. */
+  private buildLandmarks(): void {
+    // The Ring of the Old Kings, on the highland shoulder.
+    const cx = -118, cz = 118;
+    for (let i = 0; i < 9; i++) {
+      const a = (i / 9) * Math.PI * 2;
+      this.add("Old King Stone", "Ruins", cx + Math.sin(a) * 7, 1.9, cz + Math.cos(a) * 7,
+        1.3, 3.8, 0.9, [0.86, 0.88, 0.92], {
+          tile: TILE.BASALT, yaw: a, pitch: 0.04,
+        });
+    }
+    this.add("Old King Altar", "Ruins", cx, 0.6, cz, 2.6, 1.2, 2.6, [0.94, 0.94, 0.98], {
+      tile: TILE.BASALT, repeat: 2,
+    });
+    this.add("Old King Flame", "Ruins", cx, 1.5, cz, 0.8, 1.0, 0.8, [1, 0.7, 0.3], { emissive: 0.85 });
+
+    // Waystones along the Kingsroad.
+    for (let i = -3; i <= 3; i++) {
+      this.add("Road Waystone", "Ruins", i * 23, 1.0, -44, 0.7, 2.0, 0.4, [0.9, 0.9, 0.88], {
+        tile: TILE.ASHLAR, yaw: 0.1,
+      });
+      this.add("Road Waystone Mark", "Ruins", i * 23, 1.7, -43.8, 0.34, 0.34, 0.06,
+        [0.92, 0.76, 0.34], { emissive: 0.22 });
+    }
+
+    // A hill fort ruin above the river vale.
+    for (let i = 0; i < 12; i++) {
+      const a = (i / 12) * Math.PI * 2;
+      this.add("Hillfort Rampart", "Ruins", 64 + Math.sin(a) * 11, 1.2, -92 + Math.cos(a) * 11,
+        5.4, 2.4, 1.2, [0.86, 0.86, 0.8], { tile: TILE.MOSSY, repeat: 3, yaw: a, pitch: 0.08 });
+    }
+    this.add("Hillfort Gate", "Ruins", 64, 2.0, -81, 4.0, 4.0, 1.2, [0.2, 0.18, 0.16], { tile: TILE.OAK });
+
+    // A shrine on the road south of Valoria.
+    this.add("Roadside Shrine", "Ruins", 18, 2.0, -10, 3.0, 4.0, 3.0, [0.94, 0.9, 0.82], {
+      tile: TILE.MARBLE, repeat: 2,
+    });
+    this.add("Shrine Flame", "Ruins", 18, 0.8, -10, 0.5, 0.8, 0.5, [1, 0.76, 0.34], { emissive: 0.8 });
+  }
+
+  /** Ships, sea stacks and a lighthouse: the coast is content, not an edge. */
+  private buildSea(): void {
+    const port = SETTLEMENTS.filter((s) => s.port && s.x > 100);
+    const houseFor = (index: number) => houseOf(port[index % port.length]?.owner ?? "southern_sultanate");
+    const ship = (
+      x: number, z: number, yaw: number, scale: number, kind: "fishing" | "merchant" | "war",
+      index: number,
+    ): void => {
+      const house = houseFor(index);
+      const hull: [number, number, number] = kind === "war" ? [0.36, 0.28, 0.22] : [0.44, 0.32, 0.2];
+      this.add(`${kind} ship hull`, "Sea", x, 1.0 * scale, z, 3.2 * scale, 1.5 * scale, 11 * scale, hull, {
+        tile: TILE.WOOD, repeat: 5, yaw,
+      });
+      this.add("Ship deck", "Sea", x, 1.85 * scale, z, 2.8 * scale, 0.22 * scale, 9.4 * scale,
+        [0.72, 0.58, 0.38], { tile: TILE.WOOD, repeat: 6, yaw, meta: false });
+      this.add("Ship mast", "Sea", x, 5.0 * scale, z, 0.34 * scale, 6.6 * scale, 0.34 * scale,
+        [0.4, 0.3, 0.19], { tile: TILE.OAK, yaw, meta: false });
+      if (kind !== "fishing") {
+        this.add("Ship sail", "Sea", x, 5.2 * scale, z, 0.1 * scale, 3.6 * scale, 6.0 * scale,
+          [0.94, 0.9, 0.8], { tile: TILE.CLOTH, emissive: 0.04, yaw, meta: false });
+      } else {
+        this.add("Fishing net", "Sea", x + 1.2, 2.4, z, 0.1, 1.6, 3.0, [0.84, 0.8, 0.66], {
+          tile: TILE.CLOTH, yaw,
+        });
+      }
+      if (kind === "war") {
+        for (let i = 0; i < 5; i++) {
+          this.add("Ship oar", "Sea", x + Math.cos(yaw) * (-4 + i * 2), 1.2, z - Math.sin(yaw) * (-4 + i * 2),
+            4.4, 0.14, 0.2, [0.55, 0.42, 0.26], { tile: TILE.OAK, yaw, meta: false });
+        }
+        this.add("Ship ram", "Sea", x - Math.sin(yaw) * 5.8, 0.9, z - Math.cos(yaw) * 5.8,
+          0.8, 0.8, 1.6, [0.42, 0.44, 0.48], { tile: TILE.IRON, yaw, meta: false });
+      }
+      this.add("Ship pennant", "Sea", x, 8.4 * scale, z, 0.06, 0.8 * scale, 1.2 * scale,
+        house.banner, { tile: house.heraldry, emissive: 0.05, yaw, meta: false });
+    };
+
+    // Fishing boats along the whole coast.
+    for (let i = 0; i < 8; i++) {
+      const z = -140 + i * 38 + this.random() * 12;
+      ship(COAST_X + 10 + this.random() * 14, z, this.random() * 0.6 - 0.3, 0.55, "fishing", i);
+    }
+    // Merchantmen on the sea road, and two warships on patrol.
+    for (let i = 0; i < 4; i++) {
+      ship(COAST_X + 26 + i * 4, -90 + i * 70, 0.08, 0.95, "merchant", i);
+    }
+    ship(COAST_X + 20, 32, -0.12, 1.15, "war", 0);
+    ship(COAST_X + 24, -66, 0.18, 1.15, "war", 1);
+
+    // Sea stacks and a lighthouse on the point.
+    for (let i = 0; i < 5; i++) {
+      const z = -120 + i * 58;
+      for (let tier = 0; tier < 3; tier++) {
+        this.add("Sea Stack", "Sea", COAST_X + 6 + tier * 0.4, 1.2 + tier * 2.0, z,
+          5.0 - tier * 1.1, 2.8, 4.4 - tier, [0.72, 0.74, 0.78], {
+            tile: TILE.BASALT, repeat: 3, yaw: i + tier,
+          });
+      }
+    }
+    const lh = houseOf("southern_sultanate");
+        this.add("Lighthouse Tower", "Sea", COAST_X - 8, 9, 78, 4.6, 18, 4.6, [0.96, 0.94, 0.88], {
+      tile: TILE.ASHLAR, repeat: 6,
+    });
+    for (let i = 0; i < 4; i++) {
+      this.add("Lighthouse Band", "Sea", COAST_X - 8, 3 + i * 4.4, 78, 4.8, 0.8, 4.8, lh.banner, {
+        tile: lh.heraldry, emissive: 0.06,
+      });
+    }
+    this.add("Lighthouse Lamp", "Sea", COAST_X - 8, 18.4, 78, 2.2, 2.0, 2.2, [1, 0.86, 0.46], {
+      emissive: 1,
+    });
+    this.add("Lighthouse Cap", "Sea", COAST_X - 8, 19.8, 78, 3.2, 0.8, 3.2, [0.36, 0.34, 0.32], {
+      tile: TILE.SLATE,
+    });
+  }
+
+  /** Caravans, bandit camps and the working people of the roads and ports. */
+  private buildTravel(): void {
+    const caravan = (x: number, z: number, houseId: string, count: number): void => {
+      this.add("Caravan Wagon", "Travel", x, 0.9, z, 3.2, 0.3, 1.8, [0.48, 0.34, 0.21], {
+        tile: TILE.WOOD, repeat: 2, yaw: 0.1,
+      });
+      for (const side of [-1, 1]) {
+        this.add("Caravan Wheel", "Travel", x + side * 1.1, 0.55, z + 0.9, 0.9, 0.9, 0.16,
+          [0.34, 0.24, 0.16], { tile: TILE.OAK });
+      }
+      this.add("Caravan Load", "Travel", x, 1.3, z, 2.8, 0.7, 1.5, [0.74, 0.62, 0.36], {
+        tile: TILE.THATCH,
+      });
+      for (let i = 0; i < count; i++) {
+        const a = (i / count) * Math.PI * 2;
+        this.addCharacter(
+          `${houseOf(houseId).name} Caravan Hand ${i + 1}`, "ally",
+          x + Math.sin(a) * 2.6, z + Math.cos(a) * 2.6, 50, houseId, false,
+          i === 0 ? "merchant" : "caravan",
+        );
+      }
+    };
+    caravan(0, 18, "river_kingdom", 3);
+    caravan(-52, 52, "western_clans", 3);
+    caravan(96, 118, "southern_sultanate", 3);
+    caravan(36, -36, "eastern_tribes", 2);
+
+    const banditCamp = (x: number, z: number, name: string): void => {
+      for (let i = 0; i < 3; i++) {
+        const a = (i / 3) * Math.PI * 2;
+        this.add("Bandit Tent", "Travel", x + Math.sin(a) * 3.4, 0.9, z + Math.cos(a) * 3.4,
+          2.8, 1.8, 2.4, [0.48, 0.42, 0.32], {
+            tile: TILE.CLOTH, repeat: 2, yaw: -a, pitch: 0.4,
+            body: i === 0 ? { hx: 1.4, hz: 1.2, solid: true } : undefined,
+          });
+      }
+      this.add("Bandit Fire", "Travel", x, 0.6, z, 0.9, 1.0, 0.9, [1, 0.55, 0.2], { emissive: 0.9 });
+      for (let i = 0; i < 4; i++) {
+        const a = (i / 4) * Math.PI * 2;
+        this.addCharacter(`${name} ${unitTitle("enemy", i)}`, "enemy",
+          x + Math.sin(a) * 2.4, z + Math.cos(a) * 2.4, 42, "free_company", false, "bandit");
+      }
+    };
+    banditCamp(-96, -104, "Greywood Bandits");
+    banditCamp(84, 74, "Dune Cutthroats");
+    banditCamp(-46, 116, "Moor Reavers");
+
+    // Working sailors in every coastal harbour.
+    for (const site of SETTLEMENTS) {
+      if (!site.port) continue;
+      const count = site.x > 100 ? 4 : 2;
+      for (let i = 0; i < count; i++) {
+        this.addCharacter(
+          `${site.name} Sailor ${i + 1}`, "ally",
+          site.x + 18 + this.random() * 6, site.z - 8 + i * 4.4, 40, site.owner, true, "sailor",
+        );
+      }
+    }
+
+    // A free company outpost on the road: mercenaries you can see and fight beside.
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2;
+      this.addCharacter("Company Outrider", "ally", SPAWN.x - 12 + Math.sin(a) * 2.2, SPAWN.z + 6 + Math.cos(a) * 2.2,
+        60, "free_company", false, i === 0 ? "officer" : "mercenary");
+    }
+
+    // Two labourers at every mine and quarry holding.
+    for (const site of SETTLEMENTS) {
+      if (site.resource !== "iron" && site.resource !== "stone") continue;
+      for (let i = 0; i < 2; i++) {
+        this.addCharacter(`${site.name} Quarryman ${i + 1}`, "ally",
+          site.x - 16 - i * 2, site.z + 12 + i * 1.6, 40, site.owner, true, "worker");
+      }
     }
   }
 
@@ -475,7 +1022,7 @@ export class MedievalWorld {
     this.add("Campfire Logs", "Camp", cx, 0.32, cz, 1.5, 0.28, 1.5, [0.5, 0.34, 0.2], {
       tile: TILE.OAK, yaw: 0.6, pitch: 0.12,
     });
-    this.world.create({
+    this.flameId = this.world.create({
       Transform: { x: cx, y: 0.82, z: cz, yaw: 0, pitch: 0, sx: 0.72, sy: 0.9, sz: 0.72 },
       Appearance: { r: 1, g: 0.6, b: 0.2, tile: -1, repeat: 1, emissive: 0.95, flash: 1 },
       Meta: { name: "Campfire Flame", group: "Camp" },
@@ -734,6 +1281,19 @@ export class MedievalWorld {
     return current + angleDelta(current, target) * clamp(t, 0, 1);
   }
 
+  /** Bucket every non-character entity once, after the world is authored. */
+  private indexStatic(): void {
+    this.staticChunks.clear();
+    for (const id of this.world.query("Transform", "Appearance")) {
+      if (this.world.get(id, "Character")) continue;
+      const t = this.world.require<Transform>(id, "Transform");
+      const key = `${Math.floor(t.x / MedievalWorld.CHUNK)},${Math.floor(t.z / MedievalWorld.CHUNK)}`;
+      const bucket = this.staticChunks.get(key);
+      if (bucket) bucket.push(id);
+      else this.staticChunks.set(key, [id]);
+    }
+  }
+
   private rebuildBodyGrid(): void {
     this.bodyGrid.clear();
     for (const id of this.world.query("Body", "Transform")) {
@@ -843,52 +1403,24 @@ export class MedievalWorld {
   // ---------------------------------------------------------------- rendering
 
   buildInstances(out: Instance[], selected: Entity | null, time: number, view?: Vec3): void {
-    // The basin is bigger than the fog can show, so anything behind the far
-    // plane is dropped before it reaches the instancing buffer.
-    const cull = 158 * 158;
-    const flame = this.world.query("Appearance").find((id) => {
-      const meta = this.world.get<Meta>(id, "Meta");
-      return meta?.name === "Campfire Flame";
-    });
-    if (flame) {
-      const a = this.world.require<Appearance>(flame, "Appearance");
-      a.emissive = 0.6 + Math.sin(time * 9) * 0.15 + Math.sin(time * 3.3) * 0.1;
+    // The basin is bigger than the fog can show, so anything beyond the far
+    // plane is dropped before it reaches the instancing buffer. Static scenery
+    // is bucketed, so only the chunks around the camera are even visited.
+    const cull = 120 * 120;
+    if (this.flameId) {
+      const flame = this.world.get<Appearance>(this.flameId, "Appearance");
+      if (flame) flame.emissive = 0.6 + Math.sin(time * 9) * 0.15 + Math.sin(time * 3.3) * 0.1;
     }
 
-    for (const id of this.world.query("Transform", "Appearance")) {
-      const t = this.world.require<Transform>(id, "Transform");
-      if (view && id !== selected) {
+    const emitStatic = (id: Entity, force = false): void => {
+      const t = this.world.get<Transform>(id, "Transform");
+      const a = this.world.get<Appearance>(id, "Appearance");
+      if (!t || !a) return;
+      if (!force && view) {
         const dx = t.x - view.x;
         const dz = t.z - view.z;
-        if (dx * dx + dz * dz > cull) continue;
+        if (dx * dx + dz * dz > cull) return;
       }
-      const a = this.world.require<Appearance>(id, "Appearance");
-      const c = this.world.get<Character>(id, "Character");
-
-      if (c) {
-        if (c.hp <= 0) continue;
-        // Walking is inferred from frame-to-frame movement so the legs swing
-        // only when the unit is actually going somewhere.
-        const previous = this.lastPositions.get(id);
-        const moved = previous ? Math.hypot(t.x - previous.x, t.z - previous.z) : 0;
-        this.lastPositions.set(id, { x: t.x, z: t.z });
-        const window = c.faction === "player" ? 0.42 : 1.15;
-        emitFigure(out, {
-          id,
-          x: t.x, z: t.z, yaw: t.yaw,
-          house: houseOf(c.house ?? "free_company"),
-          faction: c.faction,
-          hp: c.hp, maxHp: c.maxHp,
-          swing: c.cooldown > 0.01 ? 1 - Math.min(1, c.cooldown / window) : 0,
-          moving: moved > 0.012,
-          time,
-          selected: id === selected,
-          flash: a.flash,
-          civilian: c.civilian === true,
-        });
-        continue;
-      }
-
       out.push({
         x: t.x, y: t.y, z: t.z,
         sx: t.sx, sy: t.sy, sz: t.sz,
@@ -900,6 +1432,64 @@ export class MedievalWorld {
         emissive: Math.min(1, a.emissive + a.flash * 0.8),
         selected: id === selected,
       });
+    };
+
+    // Characters move every tick, so they are few and are walked directly.
+    let selectedDrawn = false;
+    for (const id of this.world.query("Character", "Transform", "Appearance")) {
+      const c = this.world.get<Character>(id, "Character");
+      const t = this.world.get<Transform>(id, "Transform");
+      const a = this.world.get<Appearance>(id, "Appearance");
+      if (!c || !t || !a || c.hp <= 0) continue;
+      if (view && id !== selected) {
+        const dx = t.x - view.x;
+        const dz = t.z - view.z;
+        if (dx * dx + dz * dz > cull) continue;
+      }
+      selectedDrawn = selectedDrawn || id === selected;
+      // Walking is inferred from frame-to-frame movement so the legs swing
+      // only when the unit is actually going somewhere.
+      const previous = this.lastPositions.get(id);
+      const moved = previous ? Math.hypot(t.x - previous.x, t.z - previous.z) : 0;
+      this.lastPositions.set(id, { x: t.x, z: t.z });
+      const window = c.faction === "player" ? 0.42 : 1.15;
+      emitFigure(out, {
+        id,
+        x: t.x, z: t.z, yaw: t.yaw,
+        house: houseOf(c.house ?? "free_company"),
+        faction: c.faction,
+        hp: c.hp, maxHp: c.maxHp,
+        swing: c.cooldown > 0.01 ? 1 - Math.min(1, c.cooldown / window) : 0,
+        moving: moved > 0.012,
+        time,
+        selected: id === selected,
+        flash: a.flash,
+        civilian: c.civilian === true,
+        role: c.role,
+      });
+    }
+
+    if (!view) {
+      for (const bucket of this.staticChunks.values()) {
+        for (const id of bucket) emitStatic(id);
+      }
+      return;
+    }
+
+    const chunk = MedievalWorld.CHUNK;
+    const radius = Math.ceil(Math.sqrt(cull) / chunk) + 1;
+    const cx = Math.floor(view.x / chunk);
+    const cz = Math.floor(view.z / chunk);
+    for (let ox = -radius; ox <= radius; ox++) {
+      for (let oz = -radius; oz <= radius; oz++) {
+        const bucket = this.staticChunks.get(`${cx + ox},${cz + oz}`);
+        if (!bucket) continue;
+        for (const id of bucket) emitStatic(id);
+      }
+    }
+    // Keep the selected object visible even if it is outside the fog.
+    if (selected && !selectedDrawn && !this.world.get(selected, "Character")) {
+      emitStatic(selected, true);
     }
   }
 

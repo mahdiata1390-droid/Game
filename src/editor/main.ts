@@ -15,7 +15,8 @@ import {
 } from "../game/world";
 import { Council } from "./council";
 import { AudioDirector } from "../engine/audio";
-import { COAST_X } from "../game/geography";
+import { COAST_X, SITES } from "../game/geography";
+import { biomeAt, biomeOf } from "../game/biomes";
 import { ITEMS, ITEM_ORDER, type ItemId } from "../game/items";
 import { restoreGame, serializeGame } from "../game/save";
 
@@ -643,12 +644,29 @@ function updateAudioScene(): void {
   }
   const night = game.hour < 6 || game.hour > 20;
   audio.setMusic(danger ? "battle" : night ? "night" : "overworld");
+
+  // The bed follows the ground you stand on: pine wind in the north, surf on
+  // the Silver Coast, hearth and hammer inside a settlement, dry wind in the
+  // dunes. It is the same recorded library, but it is no longer one loop for
+  // the whole basin.
   const coastal = here.x > COAST_X - 46;
-  audio.setAmbience(coastal ? "waves" : "wind");
+  const biome = biomeOf(biomeAt(here.x, here.z));
+  const inSettlement = SITES.some((site) => Math.hypot(site.x - here.x, site.z - here.z) < 20);
+  audio.setAmbience(inSettlement ? "fire" : biome.ambience);
   const now = performance.now();
   if (now > ambientCueAt) {
-    ambientCueAt = now + 22000 + Math.random() * 26000;
-    audio.play(coastal ? "seagull" : "crows", { volume: 0.28 });
+    ambientCueAt = now + 18000 + Math.random() * 24000;
+    const cue = inSettlement
+      ? (Math.random() < 0.5 ? "anvil" : "bell")
+      : biome.id === "forest" ? "crows"
+        : biome.id === "coast" ? "seagull"
+          : biome.id === "steppe" ? "horse-gallop"
+            : "wind";
+    audio.play(cue, { volume: cue === "bell" ? 0.16 : 0.26 });
+  }
+  // Coastal gulls are worth hearing even when the bed is the surf itself.
+  if (coastal && biome.id !== "coast" && now > ambientCueAt - 14000) {
+    audio.play("seagull", { volume: 0.2 });
   }
 }
 

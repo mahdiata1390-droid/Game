@@ -54,6 +54,20 @@ export function multiply(out: Mat4, a: Mat4, b: Mat4): Mat4 {
   return out;
 }
 
+export function orthographic(
+  out: Mat4, left: number, right: number, bottom: number, top: number, near: number, far: number,
+): Mat4 {
+  out.fill(0);
+  out[0] = 2 / (right - left);
+  out[5] = 2 / (top - bottom);
+  out[10] = -2 / (far - near);
+  out[12] = -(right + left) / (right - left);
+  out[13] = -(top + bottom) / (top - bottom);
+  out[14] = -(far + near) / (far - near);
+  out[15] = 1;
+  return out;
+}
+
 export function perspective(out: Mat4, fovY: number, aspect: number, near: number, far: number): Mat4 {
   const f = 1 / Math.tan(fovY / 2);
   out.fill(0);
