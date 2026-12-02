@@ -652,11 +652,11 @@ function updateAudioScene(): void {
   const inSettlement = SITES.some((site) => Math.hypot(site.x - here.x, site.z - here.z) < 20);
   audio.setMusic(
     danger
-      ? "battle"
+      ? "kings"
       : inSettlement
         ? "fair"
         : night
-          ? "night"
+          ? "bards"
           : biome.id === "plains"
             ? "peasant"
             : "overworld",

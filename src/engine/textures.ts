@@ -10,11 +10,13 @@
 // texture by their albedo, so a single stone tile can become cold granite in
 // the north, cream ashlar on the river or sun-baked sandstone in the south.
 
-export const ATLAS_CELL = 128;
+export const ATLAS_CELL = 256;
 export const ATLAS_TILES_PER_ROW = 8;
 export const ATLAS_PX = ATLAS_CELL * ATLAS_TILES_PER_ROW;
 
-const CELL = ATLAS_CELL;
+/** Resolution the procedural painters work at; upscaled into the HD cells. */
+export const PAINT_CELL = 128;
+const CELL = PAINT_CELL;
 
 type Rand = () => number;
 type Painter = (ctx: CanvasRenderingContext2D, rand: Rand) => void;
@@ -787,13 +789,20 @@ export const HD_TILE_IMAGES: Record<number, string> = {
   7: "textures/hd/aerial_sand.jpg",
   8: "textures/hd/brick_moss_001.jpg",
   9: "textures/hd/blue_plaster_wall.jpg",
+  10: "textures/hd/castle_brick_01.jpg",
   11: "textures/hd/wood_planks.jpg",
+  12: "textures/hd/black_oak_veneer.jpg",
   13: "textures/hd/ceramic_roof_01.jpg",
-  17: "textures/hd/blue_plaster_wall.jpg",
+  14: "textures/hd/dark_wood.jpg",
+  15: "textures/hd/castle_wall_slates.jpg",
+  16: "textures/hd/clay_roof_tiles_02.jpg",
+  17: "textures/hd/clay_plaster.jpg",
   18: "textures/hd/brown_mud.jpg",
   19: "textures/hd/blue_metal_plate.jpg",
   20: "textures/hd/blue_metal_plate.jpg",
   23: "textures/hd/brown_leather.jpg",
+  24: "textures/hd/faux_fur_geometric.jpg",
+  25: "textures/hd/fabric_leather_01.jpg",
 };
 
 function loadImage(src: string): Promise<HTMLImageElement> {
@@ -856,7 +865,7 @@ export async function upgradeAtlasToHd(
  * by PAD pixels and its own edge pixels are smeared into the guard band, so a
  * filtered sample can never reach a different tile.
  */
-export const ATLAS_PAD_PX = 8;
+export const ATLAS_PAD_PX = 16;
 
 export function createAtlasCanvas(): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
@@ -870,14 +879,14 @@ export function createAtlasCanvas(): HTMLCanvasElement {
   tile.width = CELL;
   tile.height = CELL;
   const tileCtx = tile.getContext("2d")!;
-  const inner = CELL - ATLAS_PAD_PX * 2;
+  const inner = ATLAS_CELL - ATLAS_PAD_PX * 2;
 
   painters.forEach((paint, index) => {
     tileCtx.clearRect(0, 0, CELL, CELL);
     paint(tileCtx, mulberry32(1000 + index * 7919));
 
-    const x = (index % ATLAS_TILES_PER_ROW) * CELL;
-    const y = Math.floor(index / ATLAS_TILES_PER_ROW) * CELL;
+    const x = (index % ATLAS_TILES_PER_ROW) * ATLAS_CELL;
+    const y = Math.floor(index / ATLAS_TILES_PER_ROW) * ATLAS_CELL;
     const ox = x + ATLAS_PAD_PX;
     const oy = y + ATLAS_PAD_PX;
     ctx.drawImage(tile, 0, 0, CELL, CELL, ox, oy, inner, inner);
