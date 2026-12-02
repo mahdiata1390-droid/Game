@@ -769,6 +769,83 @@ function heraldryField(ctx: CanvasRenderingContext2D, rand: Rand): void {
   ctx.fillRect(0, 0, CELL, CELL);
 }
 
+// -------------------------------------------------------------------- HD streaming pack
+
+/**
+ * Real, high-resolution photographs (Poly Haven, CC0) that stream in after
+ * boot and replace the procedural paint for the surfaces they cover. They are
+ * shipped inside the build, so the upgrade works offline on Android too.
+ */
+export const HD_TILE_IMAGES: Record<number, string> = {
+  0: "textures/hd/aerial_grass_rock.jpg",
+  1: "textures/hd/aerial_sand.jpg",
+  2: "textures/hd/brown_mud.jpg",
+  3: "textures/hd/aerial_sand.jpg",
+  4: "textures/hd/castle_brick_01.jpg",
+  5: "textures/hd/brick_wall_001.jpg",
+  6: "textures/hd/aerial_rocks_01.jpg",
+  7: "textures/hd/aerial_sand.jpg",
+  8: "textures/hd/brick_moss_001.jpg",
+  9: "textures/hd/blue_plaster_wall.jpg",
+  11: "textures/hd/wood_planks.jpg",
+  13: "textures/hd/ceramic_roof_01.jpg",
+  17: "textures/hd/blue_plaster_wall.jpg",
+  18: "textures/hd/brown_mud.jpg",
+  19: "textures/hd/blue_metal_plate.jpg",
+  20: "textures/hd/blue_metal_plate.jpg",
+  23: "textures/hd/brown_leather.jpg",
+};
+
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error(`could not load ${src}`));
+    img.src = src.startsWith("/") ? src : `/${src}`;
+  });
+}
+
+/**
+ * Streams the HD pack into an existing atlas texture. The procedural atlas is
+ * already on the GPU, so the world renders immediately; this swaps in the
+ * photographs once they have decoded, with no change to the instance data.
+ */
+export async function upgradeAtlasToHd(
+  gl: WebGL2RenderingContext,
+  texture: WebGLTexture,
+): Promise<void> {
+  const canvas = createAtlasCanvas();
+  const ctx = canvas.getContext("2d")!;
+  const entries = Object.entries(HD_TILE_IMAGES);
+  await Promise.all(
+    entries.map(async ([tileStr, src]) => {
+      const tile = Number(tileStr);
+      let img: HTMLImageElement | null = null;
+      try {
+        img = await loadImage(src);
+      } catch {
+        return;
+      }
+      const x = (tile % ATLAS_TILES_PER_ROW) * ATLAS_CELL;
+      const y = Math.floor(tile / ATLAS_TILES_PER_ROW) * ATLAS_CELL;
+      const inner = ATLAS_CELL - ATLAS_PAD_PX * 2;
+      const ox = x + ATLAS_PAD_PX;
+      const oy = y + ATLAS_PAD_PX;
+      ctx.drawImage(img, 0, 0, img.width, img.height, ox, oy, inner, inner);
+      // smear the photo's own edges into the guard band, as the procedural
+      // tiles do, so mip filtering cannot bleed into a neighbour.
+      ctx.drawImage(img, 0, 0, img.width, 1, ox, y, inner, ATLAS_PAD_PX);
+      ctx.drawImage(img, 0, img.height - 1, img.width, 1, ox, oy + inner, inner, ATLAS_PAD_PX);
+      ctx.drawImage(img, 0, 0, 1, img.height, x, oy, ATLAS_PAD_PX, inner);
+      ctx.drawImage(img, img.width - 1, 0, 1, img.height, ox + inner, oy, ATLAS_PAD_PX, inner);
+    }),
+  );
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+  gl.generateMipmap(gl.TEXTURE_2D);
+}
+
 // -------------------------------------------------------------------- export
 
 /**

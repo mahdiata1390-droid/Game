@@ -52,7 +52,7 @@ const SFX: Record<SfxId, string> = {
   armour: "audio/sfx/armour.mp3",
 };
 
-export type MusicId = "overworld" | "council" | "battle" | "night" | "campaign";
+export type MusicId = "overworld" | "council" | "battle" | "night" | "campaign" | "fair" | "peasant";
 
 export const MUSIC: Record<MusicId, string> = {
   overworld: "audio/music/heartland.ogg",
@@ -60,6 +60,8 @@ export const MUSIC: Record<MusicId, string> = {
   battle: "audio/music/edge-of-silence.ogg",
   night: "audio/music/silent-waters.ogg",
   campaign: "audio/music/bridge-unseen.opus",
+  fair: "audio/music/medieval-fair-loop.ogg",
+  peasant: "audio/music/peasantry.ogg",
 };
 
 const MUSIC_VOLUME = 0.32;

@@ -1,6 +1,6 @@
 import "../styles.css";
 
-import { createAtlasTexture } from "../engine/textures";
+import { createAtlasTexture, upgradeAtlasToHd } from "../engine/textures";
 import { Input } from "../engine/input";
 import { Renderer, type Instance } from "../engine/renderer";
 import type { Entity } from "../engine/ecs";
@@ -84,6 +84,10 @@ function start(): void {
   }
   const atlas = createAtlasTexture(gl);
   renderer = new Renderer(canvas, atlas);
+  // Stream the HD texture pack in once the world is already on screen.
+  void upgradeAtlasToHd(gl, atlas).catch((error) => {
+    console.warn("HD texture pack unavailable:", (error as Error).message);
+  });
   input = new Input(canvas);
   game = new MedievalWorld();
   game.onSound = (id) => audio.play(id);
@@ -643,15 +647,25 @@ function updateAudioScene(): void {
     }
   }
   const night = game.hour < 6 || game.hour > 20;
-  audio.setMusic(danger ? "battle" : night ? "night" : "overworld");
+  const coastal = here.x > COAST_X - 46;
+  const biome = biomeOf(biomeAt(here.x, here.z));
+  const inSettlement = SITES.some((site) => Math.hypot(site.x - here.x, site.z - here.z) < 20);
+  audio.setMusic(
+    danger
+      ? "battle"
+      : inSettlement
+        ? "fair"
+        : night
+          ? "night"
+          : biome.id === "plains"
+            ? "peasant"
+            : "overworld",
+  );
 
   // The bed follows the ground you stand on: pine wind in the north, surf on
   // the Silver Coast, hearth and hammer inside a settlement, dry wind in the
   // dunes. It is the same recorded library, but it is no longer one loop for
   // the whole basin.
-  const coastal = here.x > COAST_X - 46;
-  const biome = biomeOf(biomeAt(here.x, here.z));
-  const inSettlement = SITES.some((site) => Math.hypot(site.x - here.x, site.z - here.z) < 20);
   audio.setAmbience(inSettlement ? "fire" : biome.ambience);
   const now = performance.now();
   if (now > ambientCueAt) {
